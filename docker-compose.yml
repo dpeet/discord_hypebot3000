@@ -1,0 +1,7 @@
+services:
+  hypebot:
+    build: .
+    container_name: hypebot3000
+    restart: unless-stopped
+    volumes:
+      - ./audio:/audio:ro  # Mount audio files directory

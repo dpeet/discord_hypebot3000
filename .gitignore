@@ -1,0 +1,13 @@
+# Environment
+.env
+.venv/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# uv (lock file should be committed for reproducibility)
+
+# Audio files (optional, user-specific)
+audio/

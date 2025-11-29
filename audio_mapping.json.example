@@ -1,0 +1,6 @@
+{
+  "_comment": "Map Discord user IDs to audio filenames in /audio directory",
+  "_instructions": "Get user IDs: Enable Developer Mode in Discord settings, right-click user, Copy User ID",
+  "123456789012345678": "user1_entrance.mp3",
+  "987654321098765432": "dramatic_entrance.mp3"
+}
