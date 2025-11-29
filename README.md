@@ -1,0 +1,137 @@
+# Hypebot3000
+
+![Hypebot3000](Hypebot3000.jpg)
+
+A Discord bot that announces when users join voice channels with customizable walk-on audio.
+
+## Features
+
+- Announces voice channel joins with embedded messages
+- Per-user custom walk-on audio via JSON mapping
+- TTS fallback using espeak ("[name] has arrived")
+- Auto-disconnect after audio playback
+- Docker support with Watchtower protection
+
+## How It Works
+
+Discord bots use **outbound WebSocket connections** - no inbound ports, public IP, or port forwarding needed:
+
+```
+┌─────────────────┐         ┌─────────────────────┐
+│  Bot (Docker)   │ ──────► │  Discord Gateway    │
+│                 │ WebSocket│  wss://gateway...   │
+│  No open ports  │ ◄────── │                     │
+│  needed!        │  Events │  Pushes voice joins │
+└─────────────────┘         └─────────────────────┘
+```
+
+## Setup
+
+### 1. Create a Discord Bot
+
+1. Go to [Discord Developer Portal](https://discord.com/developers/applications)
+2. Click **New Application** → Name it → Create
+3. Go to **Bot** → Click **Reset Token** → Copy the token
+4. Enable these **Privileged Gateway Intents**:
+   - Message Content Intent
+   - Server Members Intent (optional, for member count)
+5. Go to **OAuth2** → **URL Generator**:
+   - Scopes: `bot`
+   - Permissions: `Send Messages`, `Embed Links`, `Connect`, `Speak`
+6. Copy the generated URL and invite the bot to your server
+
+### 2. Get Channel ID
+
+1. In Discord: **User Settings** → **Advanced** → Enable **Developer Mode**
+2. Right-click your announcement text channel → **Copy Channel ID**
+
+### 3. Configure
+
+```bash
+cp .env.example .env
+```
+
+Edit `.env`:
+```bash
+DISCORD_TOKEN=your_bot_token_here
+ANNOUNCEMENT_CHANNEL_ID=your_text_channel_id
+AUDIO_MAPPING_PATH=/audio/audio_mapping.json
+TTS_FALLBACK_ENABLED=true
+```
+
+### 4. Set Up Audio (Optional)
+
+```bash
+mkdir -p audio
+cp audio_mapping.json.example audio/audio_mapping.json
+```
+
+Edit `audio/audio_mapping.json`:
+```json
+{
+  "123456789012345678": "user1_entrance.mp3",
+  "987654321098765432": "dramatic.mp3"
+}
+```
+
+Get user IDs: Right-click user in Discord → **Copy User ID**
+
+Place audio files in the `audio/` directory.
+
+## Running
+
+### Docker (Recommended)
+
+```bash
+docker compose up -d --build    # Start
+docker compose logs -f          # View logs
+docker compose down             # Stop
+```
+
+### Local Development
+
+```bash
+# Install uv if needed
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# Install dependencies
+uv sync
+
+# Install espeak for TTS (Linux)
+sudo apt install espeak
+
+# Run
+source .env && export DISCORD_TOKEN ANNOUNCEMENT_CHANNEL_ID AUDIO_MAPPING_PATH TTS_FALLBACK_ENABLED
+uv run python hypebot3000.py
+```
+
+## Commands
+
+| Command | Description |
+|---------|-------------|
+| `!status` | Bot status and latency |
+| `!config` | Current configuration |
+| `!myaudio` | Check your walk-on audio |
+| `!test` | Send a test announcement |
+| `!help` | List all commands |
+
+## Audio Priority
+
+1. User's mapped audio from `audio_mapping.json`
+2. `DEFAULT_WALKON_AUDIO` (if set in .env)
+3. TTS: "[display_name] has arrived" (if enabled)
+4. Silent (no audio)
+
+## Configuration Reference
+
+| Variable | Required | Default | Description |
+|----------|----------|---------|-------------|
+| `DISCORD_TOKEN` | Yes | - | Bot token from Discord Developer Portal |
+| `ANNOUNCEMENT_CHANNEL_ID` | Yes | - | Text channel ID for announcements |
+| `AUDIO_MAPPING_PATH` | No | `/audio/audio_mapping.json` | Path to user→audio mapping |
+| `DEFAULT_WALKON_AUDIO` | No | - | Default audio for unmapped users |
+| `TTS_FALLBACK_ENABLED` | No | `true` | Enable espeak TTS fallback |
+
+## License
+
+MIT
