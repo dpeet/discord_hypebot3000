@@ -20,8 +20,5 @@ RUN uv sync --no-dev --frozen
 # Copy application code
 COPY hypebot3000.py ./
 
-# Copy .env file into container
-COPY .env ./
-
 # Run the bot
 CMD ["uv", "run", "python", "hypebot3000.py"]
