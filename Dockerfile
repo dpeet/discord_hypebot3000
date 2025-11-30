@@ -22,3 +22,4 @@ COPY hypebot3000.py ./
 
 # Run the bot
 CMD ["uv", "run", "python", "hypebot3000.py"]
+

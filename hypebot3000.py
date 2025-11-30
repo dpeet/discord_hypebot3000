@@ -40,6 +40,13 @@ AUDIO_MAPPING_PATH = os.getenv("AUDIO_MAPPING_PATH", "/audio/audio_mapping.json"
 DEFAULT_WALKON_AUDIO = os.getenv("DEFAULT_WALKON_AUDIO")
 TTS_FALLBACK_ENABLED = os.getenv("TTS_FALLBACK_ENABLED", "true").lower() in ("true", "1", "yes")
 
+# Kokoro TTS configuration
+KOKORO_TTS_URL = os.getenv("KOKORO_TTS_URL", "")
+KOKORO_TTS_VOICE = os.getenv("KOKORO_TTS_VOICE", "af_bella")
+
+# Text announcement toggle
+TEXT_ANNOUNCEMENTS_ENABLED = os.getenv("TEXT_ANNOUNCEMENTS_ENABLED", "true").lower() in ("true", "1", "yes")
+
 # Bot setup with necessary intents
 intents = discord.Intents.default()
 intents.message_content = True
@@ -94,21 +101,59 @@ def get_user_audio(user_id: int) -> str | None:
 
 
 def generate_tts_audio(text: str) -> str | None:
-    """Generate TTS audio file using espeak. Returns path to temp WAV file."""
-    # Check if espeak is available
+    """Generate TTS audio using Kokoro TTS API, fallback to espeak."""
+    # Try Kokoro TTS first if configured
+    if KOKORO_TTS_URL:
+        result = _generate_kokoro_audio(text)
+        if result:
+            return result
+        logger.warning("Kokoro TTS failed, falling back to espeak")
+
+    return _generate_espeak_audio(text)
+
+
+def _generate_kokoro_audio(text: str) -> str | None:
+    """Generate TTS audio using Kokoro TTS API."""
+    import requests
+
+    try:
+        response = requests.post(
+            f"{KOKORO_TTS_URL}/v1/audio/speech",
+            json={
+                "model": "kokoro",
+                "voice": KOKORO_TTS_VOICE,
+                "input": text,
+                "response_format": "wav",
+            },
+            timeout=30,
+        )
+
+        if response.status_code == 200:
+            fd, temp_path = tempfile.mkstemp(suffix=".wav")
+            os.close(fd)
+            with open(temp_path, "wb") as f:
+                f.write(response.content)
+            logger.info("Generated Kokoro TTS audio for: %s", text)
+            return temp_path
+
+        logger.warning("Kokoro TTS returned status %s", response.status_code)
+        return None
+
+    except requests.RequestException as e:
+        logger.warning("Kokoro TTS unavailable: %s", e)
+        return None
+
+
+def _generate_espeak_audio(text: str) -> str | None:
+    """Fallback TTS using espeak."""
     if not shutil.which("espeak"):
         logger.warning("espeak not found - TTS fallback unavailable")
         return None
 
     try:
-        # Create temp file for audio output
         fd, temp_path = tempfile.mkstemp(suffix=".wav")
         os.close(fd)
 
-        # Generate audio with espeak
-        # -w: write to WAV file
-        # -s: speed (words per minute, default 175)
-        # -p: pitch (0-99, default 50)
         result = subprocess.run(
             ["espeak", "-w", temp_path, "-s", "150", text],
             capture_output=True,
@@ -121,14 +166,14 @@ def generate_tts_audio(text: str) -> str | None:
             Path(temp_path).unlink(missing_ok=True)
             return None
 
-        logger.debug("Generated TTS audio: %s", temp_path)
+        logger.debug("Generated espeak TTS audio: %s", temp_path)
         return temp_path
 
     except subprocess.TimeoutExpired:
         logger.error("espeak timed out")
         return None
     except Exception as e:
-        logger.exception("Failed to generate TTS audio: %s", e)
+        logger.exception("Failed to generate espeak TTS audio: %s", e)
         return None
 
 
@@ -140,8 +185,12 @@ async def on_ready() -> None:
     logger.info("Announcement channel ID: %s", ANNOUNCEMENT_CHANNEL_ID)
     logger.info("Audio mapping path: %s", AUDIO_MAPPING_PATH)
     logger.info("TTS fallback: %s", "enabled" if TTS_FALLBACK_ENABLED else "disabled")
-    if TTS_FALLBACK_ENABLED and not shutil.which("espeak"):
-        logger.warning("TTS enabled but espeak not found - install espeak for TTS support")
+    if KOKORO_TTS_URL:
+        logger.info("Kokoro TTS: %s (voice: %s)", KOKORO_TTS_URL, KOKORO_TTS_VOICE)
+    else:
+        logger.info("Kokoro TTS: disabled (using espeak fallback)")
+    if TTS_FALLBACK_ENABLED and not KOKORO_TTS_URL and not shutil.which("espeak"):
+        logger.warning("TTS enabled but neither Kokoro nor espeak available")
 
 
 @bot.event
@@ -185,33 +234,30 @@ async def handle_voice_join(
         return
 
     try:
-        # Get the text channel for announcements
-        channel = bot.get_channel(ANNOUNCEMENT_CHANNEL_ID)
-        if channel is None or not isinstance(channel, discord.TextChannel):
-            logger.error("Announcement channel %s not found or not a text channel", ANNOUNCEMENT_CHANNEL_ID)
-            return
-        announcement_channel = channel
-
-        # Send announcement message
-        embed = discord.Embed(
-            title="🎙️ Voice Channel Join",
-            description=f"{member.mention} joined {voice_channel.mention}",
-            color=discord.Color.green(),
-        )
-        if member.avatar:
-            embed.set_thumbnail(url=member.avatar.url)
-        embed.add_field(
-            name="Member",
-            value=member.display_name,
-            inline=True,
-        )
-        embed.add_field(
-            name="Channel",
-            value=voice_channel.name,
-            inline=True,
-        )
-
-        await announcement_channel.send(embed=embed)
+        # Send text announcement if enabled
+        if TEXT_ANNOUNCEMENTS_ENABLED:
+            channel = bot.get_channel(ANNOUNCEMENT_CHANNEL_ID)
+            if channel is not None and isinstance(channel, discord.TextChannel):
+                embed = discord.Embed(
+                    title="🎙️ Voice Channel Join",
+                    description=f"{member.mention} joined {voice_channel.mention}",
+                    color=discord.Color.green(),
+                )
+                if member.avatar:
+                    embed.set_thumbnail(url=member.avatar.url)
+                embed.add_field(
+                    name="Member",
+                    value=member.display_name,
+                    inline=True,
+                )
+                embed.add_field(
+                    name="Channel",
+                    value=voice_channel.name,
+                    inline=True,
+                )
+                await channel.send(embed=embed)
+            else:
+                logger.warning("Announcement channel %s not found", ANNOUNCEMENT_CHANNEL_ID)
 
         # Play walk-on audio if configured for this user
         audio_path = get_user_audio(member.id)
@@ -331,14 +377,18 @@ async def config_command(ctx: commands.Context) -> None:
         inline=False,
     )
 
-    # Check TTS fallback
+    # Check TTS configuration
     if TTS_FALLBACK_ENABLED:
-        espeak_available = shutil.which("espeak") is not None
-        tts_status = "✓ Enabled" if espeak_available else "⚠️ Enabled but espeak not found"
+        if KOKORO_TTS_URL:
+            tts_status = f"✓ Kokoro TTS\n`{KOKORO_TTS_URL}`\nVoice: `{KOKORO_TTS_VOICE}`"
+        elif shutil.which("espeak"):
+            tts_status = "✓ espeak (fallback)"
+        else:
+            tts_status = "⚠️ Enabled but no TTS available"
     else:
         tts_status = "❌ Disabled"
     embed.add_field(
-        name="TTS Fallback",
+        name="TTS",
         value=f'{tts_status}\n_Says "[name] has arrived" for unmapped users_',
         inline=False,
     )
