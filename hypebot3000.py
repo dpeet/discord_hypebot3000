@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -45,7 +46,12 @@ KOKORO_TTS_URL = os.getenv("KOKORO_TTS_URL", "")
 KOKORO_TTS_VOICE = os.getenv("KOKORO_TTS_VOICE", "af_bella")
 
 # Text announcement toggle
-TEXT_ANNOUNCEMENTS_ENABLED = os.getenv("TEXT_ANNOUNCEMENTS_ENABLED", "true").lower() in ("true", "1", "yes")
+_text_env = os.getenv("TEXT_ANNOUNCEMENTS_ENABLED", "true").lower()
+TEXT_ANNOUNCEMENTS_ENABLED = _text_env in ("true", "1", "yes")
+
+# Audio padding (silence before/after playback in milliseconds)
+AUDIO_PADDING_START_MS = get_int_env("AUDIO_PADDING_START_MS") or 300
+AUDIO_PADDING_END_MS = get_int_env("AUDIO_PADDING_END_MS") or 300
 
 # Bot setup with necessary intents
 intents = discord.Intents.default()
@@ -56,6 +62,56 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 
 # Track who's already announced per guild to avoid spam
 announced_users: dict[int, set[int]] = defaultdict(set)
+
+# Greeting templates for TTS fallback - randomly selected
+GREETING_TEMPLATES = [
+    "{name} has arrived",
+    "{name} has entered the chat",
+    "{name} just dropped in",
+    "Look who's here, it's {name}",
+    "{name} has joined the party",
+    "Everyone welcome {name}",
+    "{name} is in the building",
+    "Make way for {name}",
+    "{name} reporting for duty",
+    "{name} has logged on",
+    "{name} just showed up",
+    "Oh snap, {name} is here",
+    "{name} has graced us with their presence",
+    "Behold, {name} approaches",
+    "{name} has materialized",
+    "The legend {name} has arrived",
+    "{name} just walked in",
+    "Attention everyone, {name} is here",
+    "{name} has joined the server",
+    "Here comes {name}",
+    "{name} has entered the arena",
+    "It's {name}, what's good",
+    "{name} swoops in",
+    "Yo, {name} just got here",
+    "{name} has appeared",
+    "All rise for {name}",
+    "{name} slides into voice",
+    "Breaking news, {name} is here",
+    "{name} reporting in",
+    "What's up, {name} just joined",
+]
+
+
+def get_random_greeting(name: str) -> str:
+    """Get a random greeting template filled with the user's name."""
+    template = random.choice(GREETING_TEMPLATES)
+    return template.format(name=name)
+
+
+def get_ffmpeg_options() -> str | None:
+    """Build FFmpeg options for silence padding before/after audio."""
+    filters = []
+    if AUDIO_PADDING_START_MS > 0:
+        filters.append(f"adelay=delays={AUDIO_PADDING_START_MS}:all=1")
+    if AUDIO_PADDING_END_MS > 0:
+        filters.append(f"apad=pad_dur={AUDIO_PADDING_END_MS}ms")
+    return f'-af "{",".join(filters)}"' if filters else None
 
 
 def load_audio_mapping() -> dict[str, str]:
@@ -265,7 +321,7 @@ async def handle_voice_join(
 
         # TTS fallback if no audio configured
         if audio_path is None and TTS_FALLBACK_ENABLED:
-            tts_text = f"{member.display_name} has arrived"
+            tts_text = get_random_greeting(member.display_name)
             audio_path = generate_tts_audio(tts_text)
             is_temp_file = True
 
@@ -312,8 +368,8 @@ async def play_walkon_audio(
         else:
             vc = await voice_channel.connect()  # type: ignore[assignment]
 
-        # Create audio source
-        audio_source = discord.FFmpegPCMAudio(audio_path)
+        # Create audio source with optional silence padding
+        audio_source = discord.FFmpegPCMAudio(audio_path, options=get_ffmpeg_options())
 
         # Define callback for after playback
         def after_playback(error: Exception | None) -> None:
@@ -389,7 +445,7 @@ async def config_command(ctx: commands.Context) -> None:
         tts_status = "❌ Disabled"
     embed.add_field(
         name="TTS",
-        value=f'{tts_status}\n_Says "[name] has arrived" for unmapped users_',
+        value=f"{tts_status}\n_Random greeting for unmapped users_",
         inline=False,
     )
 
@@ -434,7 +490,9 @@ async def test_command(ctx: commands.Context) -> None:
 
     channel = bot.get_channel(ANNOUNCEMENT_CHANNEL_ID)
     if channel is None or not isinstance(channel, discord.TextChannel):
-        await ctx.send(f"❌ Announcement channel {ANNOUNCEMENT_CHANNEL_ID} not found or not a text channel.")
+        await ctx.send(
+            f"❌ Announcement channel {ANNOUNCEMENT_CHANNEL_ID} not found or not a text channel."
+        )
         return
     announcement_channel = channel
 
@@ -471,7 +529,7 @@ async def myaudio_command(ctx: commands.Context) -> None:
         if TTS_FALLBACK_ENABLED:
             await ctx.send(
                 f"ℹ️ No custom walk-on audio configured.\n"
-                f"TTS fallback will say: **\"{ctx.author.display_name} has arrived\"**\n"
+                f"TTS fallback will announce you with a random greeting.\n"
                 f"Your user ID: `{ctx.author.id}` (for custom audio setup)"
             )
         else:
@@ -486,13 +544,14 @@ async def myaudio_command(ctx: commands.Context) -> None:
 if __name__ == "__main__":
     TOKEN = os.getenv("DISCORD_TOKEN")
 
-    if not TOKEN:
+    if TOKEN is None:
         logger.error("DISCORD_TOKEN environment variable is required")
         print("\nCreate a .env file with:")
         print("  DISCORD_TOKEN=your_bot_token_here")
         print("  ANNOUNCEMENT_CHANNEL_ID=your_channel_id")
         sys.exit(1)
 
+    assert TOKEN is not None  # mypy/ty: narrowed by sys.exit above
     try:
         bot.run(TOKEN)
     except discord.LoginFailure:
