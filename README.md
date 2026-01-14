@@ -8,7 +8,8 @@ A Discord bot that announces when users join voice channels with customizable wa
 
 - Announces voice channel joins with embedded messages
 - Per-user custom walk-on audio via JSON mapping
-- TTS fallback using espeak ("[name] has arrived")
+- TTS fallback with random greetings (Kokoro API → espeak)
+- Pronunciation mapping for unpronounceable usernames
 - Auto-disconnect after audio playback
 - Docker support with Watchtower protection
 
@@ -78,6 +79,31 @@ Get user IDs: Right-click user in Discord → **Copy User ID**
 
 Place audio files in the `audio/` directory.
 
+### 5. Set Up Pronunciations (Optional)
+
+For usernames that TTS can't pronounce well (e.g., `zorblax`, `QWRTYxx`), create a pronunciation mapping:
+
+```bash
+# Create pronunciations.json in audio directory
+```
+
+Edit `audio/pronunciations.json`:
+```json
+{
+  "_comment": "Map Discord user IDs to pronounceable text for TTS",
+  "111111111111111111": {
+    "displayName": "zorblax",
+    "pronunciation": "zorb lax"
+  },
+  "222222222222222222": {
+    "displayName": "QWRTYxx",
+    "pronunciation": "Quirty ex ex"
+  }
+}
+```
+
+The bot will use the `pronunciation` value instead of the display name when generating TTS greetings.
+
 ## Running
 
 ### Docker (Recommended)
@@ -119,7 +145,9 @@ uv run python hypebot3000.py
 
 1. User's mapped audio from `audio_mapping.json`
 2. `DEFAULT_WALKON_AUDIO` (if set in .env)
-3. TTS: "[display_name] has arrived" (if enabled)
+3. TTS with random greeting (if enabled):
+   - Uses pronunciation from `pronunciations.json` if available
+   - Falls back to display name
 4. Silent (no audio)
 
 ## Configuration Reference
@@ -130,7 +158,9 @@ uv run python hypebot3000.py
 | `ANNOUNCEMENT_CHANNEL_ID` | Yes | - | Text channel ID for announcements |
 | `AUDIO_MAPPING_PATH` | No | `/audio/audio_mapping.json` | Path to user→audio mapping |
 | `DEFAULT_WALKON_AUDIO` | No | - | Default audio for unmapped users |
-| `TTS_FALLBACK_ENABLED` | No | `true` | Enable espeak TTS fallback |
+| `TTS_FALLBACK_ENABLED` | No | `true` | Enable TTS fallback |
+| `KOKORO_TTS_URL` | No | - | Kokoro TTS API URL (falls back to espeak) |
+| `KOKORO_TTS_VOICE` | No | `af_bella` | Kokoro voice to use |
 
 ## License
 

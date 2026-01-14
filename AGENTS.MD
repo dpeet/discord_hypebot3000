@@ -31,6 +31,7 @@ Single-file bot with three core flows:
 1. **Voice Join Detection** (`on_voice_state_update` → `handle_voice_join`): Monitors voice state changes, sends embed to announcement channel, plays walk-on audio
 2. **Audio Resolution** (`get_user_audio`): user mapping → default audio → TTS fallback (Kokoro API → espeak)
 3. **Audio Playback** (`play_walkon_audio`): Joins voice channel, plays via FFmpeg, auto-disconnects
+4. **Pronunciation Mapping** (`get_spoken_name`): Maps unpronounceable Discord usernames to speakable text for TTS
 
 Key state: `announced_users: dict[int, set[int]]` tracks announced users per guild to prevent spam (cleared on leave).
 
@@ -40,6 +41,7 @@ All via environment variables (see `.env.example`):
 - `DISCORD_TOKEN`, `ANNOUNCEMENT_CHANNEL_ID` (required)
 - `KOKORO_TTS_URL` for better TTS quality (falls back to espeak)
 - Audio mappings in `audio/audio_mapping.json` (user ID → filename)
+- Pronunciation mappings in `audio/pronunciations.json` (user ID → `{displayName, pronunciation}`)
 
 ## Dependencies
 

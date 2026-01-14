@@ -133,6 +133,33 @@ def load_audio_mapping() -> dict[str, str]:
         return {}
 
 
+def load_pronunciations() -> dict[str, str]:
+    """Load user ID -> pronunciation text mapping from JSON file."""
+    pronunciations_path = Path(AUDIO_MAPPING_PATH).parent / "pronunciations.json"
+    if not pronunciations_path.exists():
+        return {}
+    try:
+        with open(pronunciations_path, encoding="utf-8") as f:
+            mapping = json.load(f)
+            # Filter out comment keys (starting with _)
+            return {k: v for k, v in mapping.items() if not k.startswith("_")}
+    except json.JSONDecodeError as e:
+        logger.error("Invalid JSON in pronunciations file: %s", e)
+        return {}
+    except OSError as e:
+        logger.error("Failed to read pronunciations file: %s", e)
+        return {}
+
+
+def get_spoken_name(user_id: int, display_name: str) -> str:
+    """Get pronounceable name for TTS: check mapping, fallback to display_name."""
+    pronunciations = load_pronunciations()
+    entry = pronunciations.get(str(user_id))
+    if entry and isinstance(entry, dict):
+        return entry.get("pronunciation", display_name)
+    return display_name
+
+
 def get_user_audio(user_id: int) -> str | None:
     """Get audio file path for a user, or default if not mapped."""
     mapping = load_audio_mapping()
@@ -321,7 +348,8 @@ async def handle_voice_join(
 
         # TTS fallback if no audio configured
         if audio_path is None and TTS_FALLBACK_ENABLED:
-            tts_text = get_random_greeting(member.display_name)
+            spoken_name = get_spoken_name(member.id, member.display_name)
+            tts_text = get_random_greeting(spoken_name)
             audio_path = generate_tts_audio(tts_text)
             is_temp_file = True
 
