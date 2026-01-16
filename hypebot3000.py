@@ -63,6 +63,20 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 # Track who's already announced per guild to avoid spam
 announced_users: dict[int, set[int]] = defaultdict(set)
 
+# Queue infrastructure for batched announcements
+# Key: guild_id -> Queue of (members, voice_channel, audio_path, cleanup)
+audio_queues: dict[int, asyncio.Queue] = {}
+queue_consumers: dict[int, asyncio.Task] = {}
+
+# Batching state - key: (guild_id, channel_id) for multi-channel safety
+PendingBatch = list[tuple[discord.Member, discord.VoiceChannel]]
+pending_batches: dict[tuple[int, int], PendingBatch] = {}
+batch_timers: dict[tuple[int, int], asyncio.Task] = {}
+
+# Batching configuration
+BATCH_WINDOW_SECONDS = 2.0
+IDLE_DISCONNECT_SECONDS = 5.0
+
 # Greeting templates for TTS fallback - randomly selected
 GREETING_TEMPLATES = [
     "{name} has arrived",
@@ -102,6 +116,35 @@ def get_random_greeting(name: str) -> str:
     """Get a random greeting template filled with the user's name."""
     template = random.choice(GREETING_TEMPLATES)
     return template.format(name=name)
+
+
+# Multi-user greeting templates for batched announcements
+MULTI_GREETING_TEMPLATES = [
+    "{names} have arrived",
+    "{names} just showed up",
+    "Welcome {names}",
+    "{names} have entered the chat",
+    "{names} have joined the party",
+    "Everyone welcome {names}",
+    "{names} are in the building",
+    "Make way for {names}",
+    "{names} reporting for duty",
+    "{names} have logged on",
+]
+
+
+def get_batch_greeting(names: list[str]) -> str:
+    """Get greeting for one or more users."""
+    if not names:
+        return ""  # Defensive: caller should check, but don't crash
+    if len(names) == 1:
+        return get_random_greeting(names[0])
+    elif len(names) == 2:
+        formatted = f"{names[0]} and {names[1]}"
+    else:
+        formatted = f"{', '.join(names[:-1])}, and {names[-1]}"
+    template = random.choice(MULTI_GREETING_TEMPLATES)
+    return template.format(names=formatted)
 
 
 def get_ffmpeg_options() -> str | None:
@@ -260,6 +303,236 @@ def _generate_espeak_audio(text: str) -> str | None:
         return None
 
 
+# =============================================================================
+# Queue Infrastructure for Batched Announcements
+# =============================================================================
+
+
+def ensure_queue_consumer(guild_id: int) -> None:
+    """Ensure a queue and consumer task exist for a guild."""
+    if guild_id not in audio_queues:
+        audio_queues[guild_id] = asyncio.Queue()
+        task = asyncio.create_task(audio_queue_consumer(guild_id))
+        queue_consumers[guild_id] = task
+        logger.debug("Started audio queue consumer for guild %s", guild_id)
+
+
+async def audio_queue_consumer(guild_id: int) -> None:
+    """Background task that processes audio queue for a guild.
+
+    Handles voice connection lifecycle with idle disconnect.
+    """
+    queue = audio_queues[guild_id]
+    idle_task: asyncio.Task | None = None
+
+    async def idle_disconnect(guild: discord.Guild) -> None:
+        """Disconnect after idle timeout if queue stays empty."""
+        await asyncio.sleep(IDLE_DISCONNECT_SECONDS)
+        vc: discord.VoiceClient | None = discord.utils.get(
+            bot.voice_clients, guild=guild
+        )  # type: ignore[assignment]
+        if vc and vc.is_connected() and not vc.is_playing() and queue.empty():
+            await vc.disconnect(force=False)
+            logger.debug("Disconnected from voice after idle timeout (guild %s)", guild_id)
+
+    while True:
+        try:
+            # Wait for next item with timeout to check idle
+            try:
+                item = await asyncio.wait_for(queue.get(), timeout=1.0)
+            except TimeoutError:
+                continue
+
+            # Cancel any pending idle disconnect
+            if idle_task and not idle_task.done():
+                idle_task.cancel()
+                idle_task = None
+
+            members, voice_channel, audio_path, cleanup = item
+
+            try:
+                await play_queued_audio(members, voice_channel, audio_path, cleanup)
+            except Exception as e:
+                logger.exception("Error playing queued audio: %s", e)
+                # Clean up temp file on error
+                if cleanup:
+                    Path(audio_path).unlink(missing_ok=True)
+            finally:
+                queue.task_done()
+
+            # Start idle disconnect timer if queue is empty
+            if queue.empty() and members:
+                guild = members[0].guild
+                idle_task = asyncio.create_task(idle_disconnect(guild))
+
+        except asyncio.CancelledError:
+            logger.debug("Audio queue consumer cancelled for guild %s", guild_id)
+            break
+        except Exception as e:
+            logger.exception("Unexpected error in queue consumer (guild %s): %s", guild_id, e)
+            # Continue running despite errors
+
+
+async def play_queued_audio(
+    members: list[discord.Member],
+    voice_channel: discord.VoiceChannel,
+    audio_path: str,
+    cleanup: bool = False,
+) -> None:
+    """Play audio from queue. Serialization handled by queue consumer."""
+    if not members:
+        return
+
+    guild = members[0].guild
+
+    # Re-check that at least one member is still in the target channel
+    valid_members = [m for m in members if m.voice and m.voice.channel == voice_channel]
+    if not valid_members:
+        logger.debug("Skipping audio - no members still in channel")
+        if cleanup:
+            Path(audio_path).unlink(missing_ok=True)
+        return
+
+    try:
+        # Get or create voice client
+        vc: discord.VoiceClient | None = discord.utils.get(
+            bot.voice_clients, guild=guild
+        )  # type: ignore[assignment]
+
+        if vc is None or not vc.is_connected():
+            vc = await voice_channel.connect()
+        elif vc.channel != voice_channel:
+            await vc.move_to(voice_channel)
+
+        # vc is guaranteed non-None at this point
+        assert vc is not None
+
+        # Play with completion event
+        done = asyncio.Event()
+
+        def after_playback(error: Exception | None) -> None:
+            if error:
+                logger.error("Playback error: %s", error)
+            if cleanup:
+                try:
+                    Path(audio_path).unlink(missing_ok=True)
+                    logger.debug("Cleaned up temp audio file: %s", audio_path)
+                except Exception as e:
+                    logger.warning("Failed to clean up temp file %s: %s", audio_path, e)
+            bot.loop.call_soon_threadsafe(done.set)
+
+        audio_source = discord.FFmpegPCMAudio(audio_path, options=get_ffmpeg_options())
+        vc.play(audio_source, after=after_playback)
+
+        member_names = ", ".join(m.name for m in valid_members)
+        logger.info("Playing queued audio for %s: %s", member_names, audio_path)
+
+        await done.wait()
+
+    except discord.ClientException as e:
+        logger.error("Discord client error playing audio: %s", e)
+        if cleanup:
+            Path(audio_path).unlink(missing_ok=True)
+    except Exception as e:
+        logger.exception("Error in play_queued_audio: %s", e)
+        if cleanup:
+            Path(audio_path).unlink(missing_ok=True)
+
+
+def queue_audio(
+    guild_id: int,
+    members: list[discord.Member],
+    voice_channel: discord.VoiceChannel,
+    audio_path: str,
+    cleanup: bool = False,
+) -> None:
+    """Add audio to guild queue. Non-blocking."""
+    ensure_queue_consumer(guild_id)
+    audio_queues[guild_id].put_nowait((members, voice_channel, audio_path, cleanup))
+
+
+async def flush_batch(guild_id: int, channel_id: int) -> None:
+    """Flush pending batch to queue after timer expires."""
+    batch_key = (guild_id, channel_id)
+    batch = pending_batches.pop(batch_key, [])
+    batch_timers.pop(batch_key, None)
+
+    if not batch:
+        return
+
+    # Get voice channel from first entry (all should be same channel)
+    voice_channel = batch[0][1]
+
+    # Filter to users still in the target voice channel
+    valid = [(m, vc) for m, vc in batch if m.voice and m.voice.channel == vc]
+    if not valid:
+        logger.debug("Batch flush: no members still in channel")
+        return
+
+    # Split: custom audio users queue individually, TTS users batch together
+    tts_users: list[discord.Member] = []
+
+    for member, vc in valid:
+        audio_path = get_user_audio(member.id)
+        if audio_path:
+            # Custom audio - queue individually
+            queue_audio(guild_id, [member], vc, audio_path, cleanup=False)
+            logger.debug("Queued custom audio for %s", member.name)
+        else:
+            tts_users.append(member)
+
+    # Batch TTS users into single announcement
+    if tts_users and TTS_FALLBACK_ENABLED:
+        names = [get_spoken_name(m.id, m.display_name) for m in tts_users]
+        tts_text = get_batch_greeting(names)
+        audio_path = generate_tts_audio(tts_text)
+        if audio_path:
+            queue_audio(guild_id, tts_users, voice_channel, audio_path, cleanup=True)
+            logger.debug("Queued batched TTS for %d users: %s", len(tts_users), tts_text)
+        else:
+            user_names = ", ".join(m.name for m in tts_users)
+            logger.warning("TTS generation failed for batch: %s", user_names)
+
+
+async def _batch_timer(guild_id: int, channel_id: int) -> None:
+    """Wait then flush the batch. Fixed window - doesn't reset on new joins."""
+    await asyncio.sleep(BATCH_WINDOW_SECONDS)
+    await flush_batch(guild_id, channel_id)
+
+
+def cancel_guild_timers(guild_id: int) -> None:
+    """Cancel all batch timers for a guild."""
+    keys_to_remove = [k for k in batch_timers if k[0] == guild_id]
+    for key in keys_to_remove:
+        timer = batch_timers.pop(key, None)
+        if timer and not timer.done():
+            timer.cancel()
+
+
+def cleanup_guild(guild_id: int) -> None:
+    """Clean up all state for a guild (on leave/remove)."""
+    # Cancel timers
+    cancel_guild_timers(guild_id)
+
+    # Clear pending batches
+    keys_to_remove = [k for k in pending_batches if k[0] == guild_id]
+    for key in keys_to_remove:
+        pending_batches.pop(key, None)
+
+    # Stop queue consumer
+    consumer = queue_consumers.pop(guild_id, None)
+    if consumer and not consumer.done():
+        consumer.cancel()
+
+    # Remove queue
+    audio_queues.pop(guild_id, None)
+
+    # Clear announced users
+    announced_users.pop(guild_id, None)
+
+    logger.debug("Cleaned up state for guild %s", guild_id)
+
+
 @bot.event
 async def on_ready() -> None:
     """Called when the bot successfully connects to Discord."""
@@ -268,12 +541,32 @@ async def on_ready() -> None:
     logger.info("Announcement channel ID: %s", ANNOUNCEMENT_CHANNEL_ID)
     logger.info("Audio mapping path: %s", AUDIO_MAPPING_PATH)
     logger.info("TTS fallback: %s", "enabled" if TTS_FALLBACK_ENABLED else "disabled")
+    logger.info("Batch window: %.1fs", BATCH_WINDOW_SECONDS)
     if KOKORO_TTS_URL:
         logger.info("Kokoro TTS: %s (voice: %s)", KOKORO_TTS_URL, KOKORO_TTS_VOICE)
     else:
         logger.info("Kokoro TTS: disabled (using espeak fallback)")
     if TTS_FALLBACK_ENABLED and not KOKORO_TTS_URL and not shutil.which("espeak"):
         logger.warning("TTS enabled but neither Kokoro nor espeak available")
+
+    # Initialize queue consumers for all guilds
+    for guild in bot.guilds:
+        ensure_queue_consumer(guild.id)
+    logger.info("Initialized audio queues for %d guild(s)", len(bot.guilds))
+
+
+@bot.event
+async def on_guild_join(guild: discord.Guild) -> None:
+    """Called when the bot joins a new guild."""
+    ensure_queue_consumer(guild.id)
+    logger.info("Joined guild %s, started audio queue consumer", guild.name)
+
+
+@bot.event
+async def on_guild_remove(guild: discord.Guild) -> None:
+    """Called when the bot leaves or is removed from a guild."""
+    cleanup_guild(guild.id)
+    logger.info("Left guild %s, cleaned up state", guild.name)
 
 
 @bot.event
@@ -297,7 +590,11 @@ async def handle_voice_join(
     member: discord.Member,
     after: discord.VoiceState,
 ) -> None:
-    """Handle a user joining a voice channel."""
+    """Handle a user joining a voice channel.
+
+    Uses batching: waits BATCH_WINDOW_SECONDS to collect simultaneous joins,
+    then plays combined TTS or queues custom audio.
+    """
     # Skip if configuration incomplete
     if ANNOUNCEMENT_CHANNEL_ID is None:
         return
@@ -308,16 +605,17 @@ async def handle_voice_join(
 
     # We know channel is not None because this is called on join
     voice_channel = after.channel
-    if voice_channel is None:
+    if voice_channel is None or not isinstance(voice_channel, discord.VoiceChannel):
         return
 
     # Skip if already announced in this session (per-guild)
-    guild_announced = announced_users[member.guild.id]
+    guild_id = member.guild.id
+    guild_announced = announced_users[guild_id]
     if member.id in guild_announced:
         return
 
     try:
-        # Send text announcement if enabled
+        # Send text announcement immediately (not batched)
         if TEXT_ANNOUNCEMENTS_ENABLED:
             channel = bot.get_channel(ANNOUNCEMENT_CHANNEL_ID)
             if channel is not None and isinstance(channel, discord.TextChannel):
@@ -342,90 +640,40 @@ async def handle_voice_join(
             else:
                 logger.warning("Announcement channel %s not found", ANNOUNCEMENT_CHANNEL_ID)
 
-        # Play walk-on audio if configured for this user
-        audio_path = get_user_audio(member.id)
-        is_temp_file = False
+        # Check if user has custom audio
+        custom_audio = get_user_audio(member.id)
+        channel_id = voice_channel.id
+        batch_key = (guild_id, channel_id)
 
-        # TTS fallback if no audio configured
-        if audio_path is None and TTS_FALLBACK_ENABLED:
-            spoken_name = get_spoken_name(member.id, member.display_name)
-            tts_text = get_random_greeting(spoken_name)
-            audio_path = generate_tts_audio(tts_text)
-            is_temp_file = True
+        if custom_audio:
+            # Custom audio users queue immediately (don't batch)
+            # First, flush any pending TTS batch so custom plays after them
+            if batch_key in pending_batches:
+                await flush_batch(guild_id, channel_id)
 
-        if audio_path:
-            await play_walkon_audio(member, voice_channel, audio_path, cleanup=is_temp_file)
+            queue_audio(guild_id, [member], voice_channel, custom_audio, cleanup=False)
+            logger.info("Queued custom audio for %s joining %s", member.name, voice_channel.name)
+        else:
+            # TTS users: add to batch and start timer if needed
+            if batch_key not in pending_batches:
+                pending_batches[batch_key] = []
+
+            pending_batches[batch_key].append((member, voice_channel))
+
+            # Start timer only if not already running (fixed window)
+            if batch_key not in batch_timers or batch_timers[batch_key].done():
+                batch_timers[batch_key] = asyncio.create_task(
+                    _batch_timer(guild_id, channel_id)
+                )
+            logger.debug("Added %s to batch for channel %s", member.name, voice_channel.name)
 
         # Mark user as announced for this guild
         guild_announced.add(member.id)
-        logger.info("Announced %s joining %s", member.name, voice_channel.name)
 
     except discord.DiscordException as e:
         logger.exception("Discord error announcing join: %s", e)
     except Exception as e:
         logger.exception("Unexpected error announcing join: %s", e)
-
-
-async def play_walkon_audio(
-    member: discord.Member,
-    voice_channel: discord.abc.Connectable,
-    audio_path: str,
-    cleanup: bool = False,
-) -> None:
-    """Join voice channel, play audio, then disconnect.
-
-    Args:
-        member: The Discord member who joined
-        voice_channel: The voice channel to join
-        audio_path: Path to the audio file to play
-        cleanup: If True, delete the audio file after playback (for temp TTS files)
-    """
-    try:
-        # Check if bot is already in a voice channel in this guild
-        existing_vc = discord.utils.get(bot.voice_clients, guild=member.guild)
-
-        vc: discord.VoiceClient
-        if existing_vc is not None and isinstance(existing_vc, discord.VoiceClient):
-            if existing_vc.is_connected():
-                # Move to the new channel if different
-                if existing_vc.channel != voice_channel:
-                    await existing_vc.move_to(voice_channel)  # type: ignore[arg-type]
-                vc = existing_vc
-            else:
-                vc = await voice_channel.connect()  # type: ignore[assignment]
-        else:
-            vc = await voice_channel.connect()  # type: ignore[assignment]
-
-        # Create audio source with optional silence padding
-        audio_source = discord.FFmpegPCMAudio(audio_path, options=get_ffmpeg_options())
-
-        # Define callback for after playback
-        def after_playback(error: Exception | None) -> None:
-            if error:
-                logger.error("Playback error: %s", error)
-            # Clean up temp file if requested
-            if cleanup:
-                try:
-                    Path(audio_path).unlink(missing_ok=True)
-                    logger.debug("Cleaned up temp audio file: %s", audio_path)
-                except Exception as e:
-                    logger.warning("Failed to clean up temp file %s: %s", audio_path, e)
-            # Schedule disconnect in the event loop
-            asyncio.run_coroutine_threadsafe(vc.disconnect(force=False), bot.loop)
-
-        # Play audio if not already playing
-        if not vc.is_playing():
-            vc.play(audio_source, after=after_playback)
-            logger.info("Playing walk-on audio for %s: %s", member.name, audio_path)
-
-    except discord.ClientException as e:
-        logger.error("Discord client error playing audio: %s", e)
-        if cleanup:
-            Path(audio_path).unlink(missing_ok=True)
-    except Exception as e:
-        logger.exception("Error playing walk-on audio: %s", e)
-        if cleanup:
-            Path(audio_path).unlink(missing_ok=True)
 
 
 @bot.command(name="config")
