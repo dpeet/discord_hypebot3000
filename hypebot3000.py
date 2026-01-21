@@ -420,7 +420,9 @@ async def play_queued_audio(
                     logger.warning("Failed to clean up temp file %s: %s", audio_path, e)
             bot.loop.call_soon_threadsafe(done.set)
 
-        audio_source = discord.FFmpegPCMAudio(audio_path, options=get_ffmpeg_options())
+        audio_source = discord.FFmpegPCMAudio(
+            audio_path, options=get_ffmpeg_options(), before_options="-loglevel error"
+        )
         vc.play(audio_source, after=after_playback)
 
         if members:
