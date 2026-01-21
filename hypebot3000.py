@@ -13,6 +13,7 @@ from collections import defaultdict
 from pathlib import Path
 
 import discord
+from aiohttp import web
 from discord.ext import commands
 
 # Configure logging
@@ -361,9 +362,8 @@ async def audio_queue_consumer(guild_id: int) -> None:
                 queue.task_done()
 
             # Start idle disconnect timer if queue is empty
-            if queue.empty() and members:
-                guild = members[0].guild
-                idle_task = asyncio.create_task(idle_disconnect(guild))
+            if queue.empty():
+                idle_task = asyncio.create_task(idle_disconnect(voice_channel.guild))
 
         except asyncio.CancelledError:
             logger.debug("Audio queue consumer cancelled for guild %s", guild_id)
@@ -380,18 +380,17 @@ async def play_queued_audio(
     cleanup: bool = False,
 ) -> None:
     """Play audio from queue. Serialization handled by queue consumer."""
-    if not members:
-        return
+    guild = voice_channel.guild
 
-    guild = members[0].guild
-
-    # Re-check that at least one member is still in the target channel
-    valid_members = [m for m in members if m.voice and m.voice.channel == voice_channel]
-    if not valid_members:
-        logger.debug("Skipping audio - no members still in channel")
-        if cleanup:
-            Path(audio_path).unlink(missing_ok=True)
-        return
+    # For test audio (no members), skip member validation
+    if members:
+        # Re-check that at least one member is still in the target channel
+        valid_members = [m for m in members if m.voice and m.voice.channel == voice_channel]
+        if not valid_members:
+            logger.debug("Skipping audio - no members still in channel")
+            if cleanup:
+                Path(audio_path).unlink(missing_ok=True)
+            return
 
     try:
         # Get or create voice client
@@ -424,8 +423,11 @@ async def play_queued_audio(
         audio_source = discord.FFmpegPCMAudio(audio_path, options=get_ffmpeg_options())
         vc.play(audio_source, after=after_playback)
 
-        member_names = ", ".join(m.name for m in valid_members)
-        logger.info("Playing queued audio for %s: %s", member_names, audio_path)
+        if members:
+            member_names = ", ".join(m.name for m in members)
+            logger.info("Playing queued audio for %s: %s", member_names, audio_path)
+        else:
+            logger.info("Playing test audio: %s", audio_path)
 
         await done.wait()
 
@@ -533,6 +535,59 @@ def cleanup_guild(guild_id: int) -> None:
     logger.debug("Cleaned up state for guild %s", guild_id)
 
 
+# HTTP server for test audio endpoint (localhost only)
+TEST_AUDIO_PORT = 8765
+
+
+async def handle_test_audio(request: web.Request) -> web.Response:
+    """Handle /test-audio endpoint for CLI-triggered audio playback."""
+    try:
+        channel_id = int(request.query.get("channel", "0"))
+        text = request.query.get("text", "Test audio")
+    except ValueError:
+        return web.json_response({"error": "Invalid channel ID"}, status=400)
+
+    if not channel_id:
+        return web.json_response({"error": "channel parameter required"}, status=400)
+
+    # Find the channel
+    channel = bot.get_channel(channel_id)
+    if channel is None:
+        return web.json_response({"error": f"Channel {channel_id} not found"}, status=404)
+
+    if not isinstance(channel, discord.VoiceChannel):
+        return web.json_response({"error": "Channel is not a voice channel"}, status=400)
+
+    # Generate TTS audio
+    audio_path = generate_tts_audio(text)
+    if audio_path is None:
+        return web.json_response({"error": "Failed to generate TTS audio"}, status=500)
+
+    # Queue the audio for playback
+    queue_audio(
+        guild_id=channel.guild.id,
+        members=[],  # No specific member for test
+        voice_channel=channel,
+        audio_path=audio_path,
+        cleanup=True,
+    )
+
+    logger.info("Test audio queued: channel=%s text=%r", channel_id, text)
+    return web.json_response({"status": "queued", "channel": channel_id, "text": text})
+
+
+async def start_http_server() -> None:
+    """Start the internal HTTP server for test endpoints."""
+    app = web.Application()
+    app.router.add_get("/test-audio", handle_test_audio)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", TEST_AUDIO_PORT)
+    await site.start()
+    logger.info("Test HTTP server listening on http://127.0.0.1:%d", TEST_AUDIO_PORT)
+
+
 @bot.event
 async def on_ready() -> None:
     """Called when the bot successfully connects to Discord."""
@@ -553,6 +608,9 @@ async def on_ready() -> None:
     for guild in bot.guilds:
         ensure_queue_consumer(guild.id)
     logger.info("Initialized audio queues for %d guild(s)", len(bot.guilds))
+
+    # Start HTTP server for test endpoints
+    await start_http_server()
 
 
 @bot.event
