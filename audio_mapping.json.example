@@ -1,6 +1,7 @@
 {
-  "_comment": "Map Discord user IDs to audio filenames in /audio directory",
+  "_comment": "Map Discord user IDs to audio files. Values can be a single file or list for random selection.",
   "_instructions": "Get user IDs: Enable Developer Mode in Discord settings, right-click user, Copy User ID",
-  "123456789012345678": "user1_entrance.mp3",
-  "987654321098765432": "dramatic_entrance.mp3"
+  "_note": "Audio plays with AUDIO_PLAY_CHANCE probability (default 33%). When skipped, TTS fallback is used.",
+  "123456789012345678": ["entrance1.mp3", "entrance2.mp3", "entrance3.mp3"],
+  "987654321098765432": ["dramatic.mp3"]
 }

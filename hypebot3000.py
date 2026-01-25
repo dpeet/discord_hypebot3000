@@ -54,6 +54,23 @@ TEXT_ANNOUNCEMENTS_ENABLED = _text_env in ("true", "1", "yes")
 AUDIO_PADDING_START_MS = get_int_env("AUDIO_PADDING_START_MS") or 300
 AUDIO_PADDING_END_MS = get_int_env("AUDIO_PADDING_END_MS") or 300
 
+
+def _get_audio_play_chance() -> float:
+    """Parse AUDIO_PLAY_CHANCE with validation (0.0-1.0)."""
+    raw = os.getenv("AUDIO_PLAY_CHANCE", "0.33")
+    try:
+        val = float(raw)
+        if not 0.0 <= val <= 1.0:
+            logger.warning("AUDIO_PLAY_CHANCE must be 0-1, got %s, using 0.33", raw)
+            return 0.33
+        return val
+    except ValueError:
+        logger.warning("Invalid AUDIO_PLAY_CHANCE: %r, using 0.33", raw)
+        return 0.33
+
+
+AUDIO_PLAY_CHANCE = _get_audio_play_chance()
+
 # Bot setup with necessary intents
 intents = discord.Intents.default()
 intents.message_content = True
@@ -158,8 +175,8 @@ def get_ffmpeg_options() -> str | None:
     return f'-af "{",".join(filters)}"' if filters else None
 
 
-def load_audio_mapping() -> dict[str, str]:
-    """Load user->audio mapping from JSON file."""
+def load_audio_mapping() -> dict[str, str | list[str]]:
+    """Load user->audio mapping from JSON file. Values can be string or list."""
     mapping_path = Path(AUDIO_MAPPING_PATH)
     if not mapping_path.exists():
         logger.debug("Audio mapping file not found: %s", AUDIO_MAPPING_PATH)
@@ -205,17 +222,35 @@ def get_spoken_name(user_id: int, display_name: str) -> str:
 
 
 def get_user_audio(user_id: int) -> str | None:
-    """Get audio file path for a user, or default if not mapped."""
-    mapping = load_audio_mapping()
-    audio_file = mapping.get(str(user_id))
+    """Get audio file path for a user, with random selection and chance-based skip.
 
-    if audio_file:
-        # Audio files are relative to /audio directory
+    If user has mapped audio files (list or single string):
+    - Random selection from list of valid (existing) files
+    - Chance-based skip to TTS (only if TTS fallback is enabled)
+    Falls back to DEFAULT_WALKON_AUDIO if no valid custom audio.
+    """
+    mapping = load_audio_mapping()
+    audio_files = mapping.get(str(user_id))
+
+    if audio_files:
+        # Normalize to list
+        if isinstance(audio_files, str):
+            audio_files = [audio_files]
+
+        # Filter to existing files
         audio_dir = Path(AUDIO_MAPPING_PATH).parent
-        audio_path = audio_dir / audio_file
-        if audio_path.exists():
-            return str(audio_path)
-        logger.warning("Audio file not found for user %s: %s", user_id, audio_path)
+        valid_files = [f for f in audio_files if (audio_dir / f).exists()]
+
+        if valid_files:
+            # Apply chance-based skip only if TTS fallback is available
+            if TTS_FALLBACK_ENABLED and random.random() >= AUDIO_PLAY_CHANCE:
+                logger.debug("Skipped custom audio by chance for user %s", user_id)
+                return None  # Will fall through to TTS
+
+            chosen = random.choice(valid_files)
+            return str(audio_dir / chosen)
+        else:
+            logger.warning("No valid audio files found for user %s", user_id)
 
     # Fall back to default
     if DEFAULT_WALKON_AUDIO:
@@ -456,7 +491,12 @@ def queue_audio(
 
 
 async def flush_batch(guild_id: int, channel_id: int) -> None:
-    """Flush pending batch to queue after timer expires."""
+    """Flush pending batch to queue after timer expires.
+
+    Batching logic:
+    - Multiple users arriving together → always batched TTS for everyone
+    - Single user → chance-based custom audio or TTS
+    """
     batch_key = (guild_id, channel_id)
     batch = pending_batches.pop(batch_key, [])
     batch_timers.pop(batch_key, None)
@@ -473,29 +513,39 @@ async def flush_batch(guild_id: int, channel_id: int) -> None:
         logger.debug("Batch flush: no members still in channel")
         return
 
-    # Split: custom audio users queue individually, TTS users batch together
-    tts_users: list[discord.Member] = []
+    members = [m for m, _ in valid]
 
-    for member, vc in valid:
-        audio_path = get_user_audio(member.id)
-        if audio_path:
-            # Custom audio - queue individually
-            queue_audio(guild_id, [member], vc, audio_path, cleanup=False)
-            logger.debug("Queued custom audio for %s", member.name)
+    # Multiple users → always batched TTS announcement
+    if len(members) > 1:
+        if TTS_FALLBACK_ENABLED:
+            names = [get_spoken_name(m.id, m.display_name) for m in members]
+            tts_text = get_batch_greeting(names)
+            audio_path = generate_tts_audio(tts_text)
+            if audio_path:
+                queue_audio(guild_id, members, voice_channel, audio_path, cleanup=True)
+                logger.debug("Queued batched TTS for %d users: %s", len(members), tts_text)
+            else:
+                user_names = ", ".join(m.name for m in members)
+                logger.warning("TTS generation failed for batch: %s", user_names)
         else:
-            tts_users.append(member)
+            logger.debug("Batch of %d users but TTS disabled, skipping", len(members))
+        return
 
-    # Batch TTS users into single announcement
-    if tts_users and TTS_FALLBACK_ENABLED:
-        names = [get_spoken_name(m.id, m.display_name) for m in tts_users]
-        tts_text = get_batch_greeting(names)
+    # Single user → chance-based custom audio or TTS
+    member = members[0]
+    audio_path = get_user_audio(member.id)
+    if audio_path:
+        queue_audio(guild_id, [member], voice_channel, audio_path, cleanup=False)
+        logger.debug("Queued custom audio for %s", member.name)
+    elif TTS_FALLBACK_ENABLED:
+        name = get_spoken_name(member.id, member.display_name)
+        tts_text = get_random_greeting(name)
         audio_path = generate_tts_audio(tts_text)
         if audio_path:
-            queue_audio(guild_id, tts_users, voice_channel, audio_path, cleanup=True)
-            logger.debug("Queued batched TTS for %d users: %s", len(tts_users), tts_text)
+            queue_audio(guild_id, [member], voice_channel, audio_path, cleanup=True)
+            logger.debug("Queued TTS for %s: %s", member.name, tts_text)
         else:
-            user_names = ", ".join(m.name for m in tts_users)
-            logger.warning("TTS generation failed for batch: %s", user_names)
+            logger.warning("TTS generation failed for %s", member.name)
 
 
 async def _batch_timer(guild_id: int, channel_id: int) -> None:
@@ -542,12 +592,20 @@ TEST_AUDIO_PORT = 8765
 
 
 async def handle_test_audio(request: web.Request) -> web.Response:
-    """Handle /test-audio endpoint for CLI-triggered audio playback."""
+    """Handle /test-audio endpoint for CLI-triggered audio playback.
+
+    Query params:
+        channel: Voice channel ID (required)
+        text: TTS text to speak (default: "Test audio")
+        user: User ID to play their walk-on audio instead of TTS
+    """
     try:
         channel_id = int(request.query.get("channel", "0"))
+        user_id_str = request.query.get("user", "")
+        user_id = int(user_id_str) if user_id_str else None
         text = request.query.get("text", "Test audio")
     except ValueError:
-        return web.json_response({"error": "Invalid channel ID"}, status=400)
+        return web.json_response({"error": "Invalid channel or user ID"}, status=400)
 
     if not channel_id:
         return web.json_response({"error": "channel parameter required"}, status=400)
@@ -560,10 +618,22 @@ async def handle_test_audio(request: web.Request) -> web.Response:
     if not isinstance(channel, discord.VoiceChannel):
         return web.json_response({"error": "Channel is not a voice channel"}, status=400)
 
-    # Generate TTS audio
-    audio_path = generate_tts_audio(text)
-    if audio_path is None:
-        return web.json_response({"error": "Failed to generate TTS audio"}, status=500)
+    # Get audio: user's walk-on or TTS
+    response_info: dict[str, str | int] = {}
+    if user_id:
+        audio_path = get_user_audio(user_id)
+        if audio_path is None:
+            return web.json_response(
+                {"error": f"No walk-on audio for user {user_id}"}, status=404
+            )
+        cleanup = False
+        response_info["user"] = user_id
+    else:
+        audio_path = generate_tts_audio(text)
+        if audio_path is None:
+            return web.json_response({"error": "Failed to generate TTS audio"}, status=500)
+        cleanup = True
+        response_info["text"] = text
 
     # Queue the audio for playback
     queue_audio(
@@ -571,11 +641,11 @@ async def handle_test_audio(request: web.Request) -> web.Response:
         members=[],  # No specific member for test
         voice_channel=channel,
         audio_path=audio_path,
-        cleanup=True,
+        cleanup=cleanup,
     )
 
-    logger.info("Test audio queued: channel=%s text=%r", channel_id, text)
-    return web.json_response({"status": "queued", "channel": channel_id, "text": text})
+    logger.info("Test audio queued: channel=%s %s", channel_id, response_info)
+    return web.json_response({"status": "queued", "channel": channel_id, **response_info})
 
 
 async def start_http_server() -> None:
@@ -598,6 +668,7 @@ async def on_ready() -> None:
     logger.info("Announcement channel ID: %s", ANNOUNCEMENT_CHANNEL_ID)
     logger.info("Audio mapping path: %s", AUDIO_MAPPING_PATH)
     logger.info("TTS fallback: %s", "enabled" if TTS_FALLBACK_ENABLED else "disabled")
+    logger.info("Audio play chance: %.0f%%", AUDIO_PLAY_CHANCE * 100)
     logger.info("Batch window: %.1fs", BATCH_WINDOW_SECONDS)
     if KOKORO_TTS_URL:
         logger.info("Kokoro TTS: %s (voice: %s)", KOKORO_TTS_URL, KOKORO_TTS_VOICE)
@@ -700,32 +771,22 @@ async def handle_voice_join(
             else:
                 logger.warning("Announcement channel %s not found", ANNOUNCEMENT_CHANNEL_ID)
 
-        # Check if user has custom audio
-        custom_audio = get_user_audio(member.id)
+        # Add to batch - decision of custom audio vs TTS happens at flush time
+        # This allows group arrivals to get batched TTS together
         channel_id = voice_channel.id
         batch_key = (guild_id, channel_id)
 
-        if custom_audio:
-            # Custom audio users queue immediately (don't batch)
-            # First, flush any pending TTS batch so custom plays after them
-            if batch_key in pending_batches:
-                await flush_batch(guild_id, channel_id)
+        if batch_key not in pending_batches:
+            pending_batches[batch_key] = []
 
-            queue_audio(guild_id, [member], voice_channel, custom_audio, cleanup=False)
-            logger.info("Queued custom audio for %s joining %s", member.name, voice_channel.name)
-        else:
-            # TTS users: add to batch and start timer if needed
-            if batch_key not in pending_batches:
-                pending_batches[batch_key] = []
+        pending_batches[batch_key].append((member, voice_channel))
 
-            pending_batches[batch_key].append((member, voice_channel))
-
-            # Start timer only if not already running (fixed window)
-            if batch_key not in batch_timers or batch_timers[batch_key].done():
-                batch_timers[batch_key] = asyncio.create_task(
-                    _batch_timer(guild_id, channel_id)
-                )
-            logger.debug("Added %s to batch for channel %s", member.name, voice_channel.name)
+        # Start timer only if not already running (fixed window)
+        if batch_key not in batch_timers or batch_timers[batch_key].done():
+            batch_timers[batch_key] = asyncio.create_task(
+                _batch_timer(guild_id, channel_id)
+            )
+        logger.debug("Added %s to batch for channel %s", member.name, voice_channel.name)
 
         # Mark user as announced for this guild
         guild_announced.add(member.id)
@@ -856,11 +917,32 @@ async def myaudio_command(ctx: commands.Context) -> None:
 
     if user_audio:
         audio_dir = Path(AUDIO_MAPPING_PATH).parent
-        audio_path = audio_dir / user_audio
-        if audio_path.exists():
-            await ctx.send(f"✓ Your walk-on audio: `{user_audio}`")
-        else:
-            await ctx.send(f"⚠️ Audio configured but file not found: `{user_audio}`")
+        # Normalize to list
+        audio_files = [user_audio] if isinstance(user_audio, str) else user_audio
+
+        # Check which files exist
+        valid = [f for f in audio_files if (audio_dir / f).exists()]
+        missing = [f for f in audio_files if f not in valid]
+
+        if valid:
+            chance_pct = int(AUDIO_PLAY_CHANCE * 100)
+            # Build fallback description based on TTS availability
+            if TTS_FALLBACK_ENABLED:
+                fallback_note = f"_Plays {chance_pct}% of the time (TTS fallback otherwise)_"
+            else:
+                fallback_note = f"_Plays {chance_pct}% of the time_"
+
+            if len(valid) == 1:
+                await ctx.send(f"✓ Your walk-on audio: `{valid[0]}`\n{fallback_note}")
+            else:
+                files_list = ", ".join(f"`{f}`" for f in valid)
+                await ctx.send(
+                    f"✓ Your walk-on audio ({len(valid)} files): {files_list}\n"
+                    f"_Random selection, plays {chance_pct}% of the time_"
+                )
+        if missing:
+            missing_list = ", ".join(f"`{f}`" for f in missing)
+            await ctx.send(f"⚠️ Files not found: {missing_list}")
     else:
         if TTS_FALLBACK_ENABLED:
             await ctx.send(
@@ -874,6 +956,70 @@ async def myaudio_command(ctx: commands.Context) -> None:
                 f"Your user ID: `{ctx.author.id}`\n"
                 f"Ask an admin to add you to `audio_mapping.json`"
             )
+
+
+@bot.command(name="testaudio")
+async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
+    """Test audio playback in your current voice channel.
+
+    Usage:
+        !testaudio              - Play your walk-on audio (random from list)
+        !testaudio @user        - Play a user's walk-on audio
+        !testaudio Hello world  - Play TTS with custom text
+    """
+    # Must be in a guild with voice state
+    author = ctx.author
+    if not isinstance(author, discord.Member):
+        await ctx.send("❌ This command only works in a server.")
+        return
+
+    if not author.voice or not author.voice.channel:
+        await ctx.send("❌ You must be in a voice channel to test audio.")
+        return
+
+    voice_channel = author.voice.channel
+    if not isinstance(voice_channel, discord.VoiceChannel):
+        await ctx.send("❌ Must be in a regular voice channel (not a stage).")
+        return
+
+    # Check if arg is a user mention
+    target_user: discord.Member | None = None
+    if ctx.message.mentions:
+        mention = ctx.message.mentions[0]
+        if isinstance(mention, discord.Member):
+            target_user = mention
+        arg = ""  # Clear arg if it was a mention
+    elif not arg:
+        target_user = author
+
+    if target_user:
+        # Play user's walk-on audio
+        audio_path = get_user_audio(target_user.id)
+        if audio_path:
+            queue_audio(
+                guild_id=ctx.guild.id,  # type: ignore[union-attr]
+                members=[],
+                voice_channel=voice_channel,
+                audio_path=audio_path,
+                cleanup=False,
+            )
+            await ctx.send(f"✓ Playing walk-on audio for {target_user.display_name}")
+        else:
+            await ctx.send(f"❌ No walk-on audio configured for {target_user.display_name}")
+    else:
+        # Play TTS with custom text
+        audio_path = generate_tts_audio(arg)
+        if audio_path:
+            queue_audio(
+                guild_id=ctx.guild.id,  # type: ignore[union-attr]
+                members=[],
+                voice_channel=voice_channel,
+                audio_path=audio_path,
+                cleanup=True,
+            )
+            await ctx.send(f"✓ Playing TTS: {arg}")
+        else:
+            await ctx.send("❌ Failed to generate TTS audio")
 
 
 # Main execution

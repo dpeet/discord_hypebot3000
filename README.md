@@ -70,10 +70,14 @@ cp audio_mapping.json.example audio/audio_mapping.json
 Edit `audio/audio_mapping.json`:
 ```json
 {
-  "123456789012345678": "user1_entrance.mp3",
-  "987654321098765432": "dramatic.mp3"
+  "123456789012345678": ["entrance1.mp3", "entrance2.mp3", "entrance3.mp3"],
+  "987654321098765432": ["dramatic.mp3"]
 }
 ```
+
+- Values can be a single filename or list for random selection
+- Audio plays with `AUDIO_PLAY_CHANCE` probability (default 33%)
+- When skipped, TTS fallback is used instead for variety
 
 Get user IDs: Right-click user in Discord → **Copy User ID**
 
@@ -159,6 +163,7 @@ uv run python hypebot3000.py
 | `AUDIO_MAPPING_PATH` | No | `/audio/audio_mapping.json` | Path to user→audio mapping |
 | `DEFAULT_WALKON_AUDIO` | No | - | Default audio for unmapped users |
 | `TTS_FALLBACK_ENABLED` | No | `true` | Enable TTS fallback |
+| `AUDIO_PLAY_CHANCE` | No | `0.33` | Chance custom audio plays (0.0-1.0) |
 | `KOKORO_TTS_URL` | No | - | Kokoro TTS API URL (falls back to espeak) |
 | `KOKORO_TTS_VOICE` | No | `af_bella` | Kokoro voice to use |
 
