@@ -42,9 +42,10 @@ AUDIO_MAPPING_PATH = os.getenv("AUDIO_MAPPING_PATH", "/audio/audio_mapping.json"
 DEFAULT_WALKON_AUDIO = os.getenv("DEFAULT_WALKON_AUDIO")
 TTS_FALLBACK_ENABLED = os.getenv("TTS_FALLBACK_ENABLED", "true").lower() in ("true", "1", "yes")
 
-# Kokoro TTS configuration
-KOKORO_TTS_URL = os.getenv("KOKORO_TTS_URL", "")
-KOKORO_TTS_VOICE = os.getenv("KOKORO_TTS_VOICE", "af_bella")
+# TTS API configuration (OpenAI-compatible: Kokoro, Qwen3-TTS, etc.)
+TTS_API_URL = os.getenv("TTS_API_URL", "")
+TTS_API_VOICE = os.getenv("TTS_API_VOICE", "af_bella")
+TTS_API_MODEL = os.getenv("TTS_API_MODEL", "kokoro")
 
 # Text announcement toggle
 _text_env = os.getenv("TEXT_ANNOUNCEMENTS_ENABLED", "true").lower()
@@ -55,21 +56,26 @@ AUDIO_PADDING_START_MS = get_int_env("AUDIO_PADDING_START_MS") or 300
 AUDIO_PADDING_END_MS = get_int_env("AUDIO_PADDING_END_MS") or 300
 
 
-def _get_audio_play_chance() -> float:
-    """Parse AUDIO_PLAY_CHANCE with validation (0.0-1.0)."""
-    raw = os.getenv("AUDIO_PLAY_CHANCE", "0.33")
+def _get_float_env(name: str, default: float, min_val: float = 0.0, max_val: float = 1.0) -> float:
+    """Parse float env var with range validation."""
+    raw = os.getenv(name)
+    if raw is None:
+        return default
     try:
         val = float(raw)
-        if not 0.0 <= val <= 1.0:
-            logger.warning("AUDIO_PLAY_CHANCE must be 0-1, got %s, using 0.33", raw)
-            return 0.33
+        if not min_val <= val <= max_val:
+            logger.warning(
+                "%s must be %s-%s, got %s, using %s",
+                name, min_val, max_val, raw, default,
+            )
+            return default
         return val
     except ValueError:
-        logger.warning("Invalid AUDIO_PLAY_CHANCE: %r, using 0.33", raw)
-        return 0.33
+        logger.warning("Invalid %s: %r, using %s", name, raw, default)
+        return default
 
 
-AUDIO_PLAY_CHANCE = _get_audio_play_chance()
+AUDIO_PLAY_CHANCE = _get_float_env("AUDIO_PLAY_CHANCE", 0.33)
 
 # Bot setup with necessary intents
 intents = discord.Intents.default()
@@ -92,7 +98,7 @@ pending_batches: dict[tuple[int, int], PendingBatch] = {}
 batch_timers: dict[tuple[int, int], asyncio.Task] = {}
 
 # Batching configuration
-BATCH_WINDOW_SECONDS = 2.0
+BATCH_WINDOW_SECONDS = _get_float_env("BATCH_WINDOW_SECONDS", 0.75, min_val=0.1, max_val=10.0)
 IDLE_DISCONNECT_SECONDS = 5.0
 
 # Greeting templates for TTS fallback - randomly selected
@@ -221,13 +227,16 @@ def get_spoken_name(user_id: int, display_name: str) -> str:
     return display_name
 
 
-def get_user_audio(user_id: int) -> str | None:
+def get_user_audio(user_id: int, *, skip_chance: bool = False) -> str | None:
     """Get audio file path for a user, with random selection and chance-based skip.
 
     If user has mapped audio files (list or single string):
     - Random selection from list of valid (existing) files
     - Chance-based skip to TTS (only if TTS fallback is enabled)
     Falls back to DEFAULT_WALKON_AUDIO if no valid custom audio.
+
+    Args:
+        skip_chance: If True, skip the random chance roll and always return audio.
     """
     mapping = load_audio_mapping()
     audio_files = mapping.get(str(user_id))
@@ -243,7 +252,7 @@ def get_user_audio(user_id: int) -> str | None:
 
         if valid_files:
             # Apply chance-based skip only if TTS fallback is available
-            if TTS_FALLBACK_ENABLED and random.random() >= AUDIO_PLAY_CHANCE:
+            if not skip_chance and TTS_FALLBACK_ENABLED and random.random() >= AUDIO_PLAY_CHANCE:
                 logger.debug("Skipped custom audio by chance for user %s", user_id)
                 return None  # Will fall through to TTS
 
@@ -263,27 +272,27 @@ def get_user_audio(user_id: int) -> str | None:
 
 
 def generate_tts_audio(text: str) -> str | None:
-    """Generate TTS audio using Kokoro TTS API, fallback to espeak."""
-    # Try Kokoro TTS first if configured
-    if KOKORO_TTS_URL:
-        result = _generate_kokoro_audio(text)
+    """Generate TTS audio using TTS API, fallback to espeak."""
+    # Try TTS API first if configured
+    if TTS_API_URL:
+        result = _generate_tts_api_audio(text)
         if result:
             return result
-        logger.warning("Kokoro TTS failed, falling back to espeak")
+        logger.warning("TTS API failed, falling back to espeak")
 
     return _generate_espeak_audio(text)
 
 
-def _generate_kokoro_audio(text: str) -> str | None:
-    """Generate TTS audio using Kokoro TTS API."""
+def _generate_tts_api_audio(text: str) -> str | None:
+    """Generate TTS audio using OpenAI-compatible TTS API."""
     import requests
 
     try:
         response = requests.post(
-            f"{KOKORO_TTS_URL}/v1/audio/speech",
+            f"{TTS_API_URL}/v1/audio/speech",
             json={
-                "model": "kokoro",
-                "voice": KOKORO_TTS_VOICE,
+                "model": TTS_API_MODEL,
+                "voice": TTS_API_VOICE,
                 "input": text,
                 "response_format": "wav",
             },
@@ -295,14 +304,14 @@ def _generate_kokoro_audio(text: str) -> str | None:
             os.close(fd)
             with open(temp_path, "wb") as f:
                 f.write(response.content)
-            logger.info("Generated Kokoro TTS audio for: %s", text)
+            logger.info("Generated TTS API audio for: %s", text)
             return temp_path
 
-        logger.warning("Kokoro TTS returned status %s", response.status_code)
+        logger.warning("TTS API returned status %s", response.status_code)
         return None
 
     except requests.RequestException as e:
-        logger.warning("Kokoro TTS unavailable: %s", e)
+        logger.warning("TTS API unavailable: %s", e)
         return None
 
 
@@ -384,6 +393,11 @@ async def audio_queue_consumer(guild_id: int) -> None:
                 idle_task.cancel()
                 idle_task = None
 
+            # Skip keep-alive sentinels (used to cancel idle disconnect)
+            if item is None:
+                queue.task_done()
+                continue
+
             members, voice_channel, audio_path, cleanup = item
 
             try:
@@ -392,7 +406,7 @@ async def audio_queue_consumer(guild_id: int) -> None:
                 logger.exception("Error playing queued audio: %s", e)
                 # Clean up temp file on error
                 if cleanup:
-                    Path(audio_path).unlink(missing_ok=True)
+                    Path(audio_path).unlink(missing_ok=True)  # noqa: ASYNC240
             finally:
                 queue.task_done()
 
@@ -424,7 +438,7 @@ async def play_queued_audio(
         if not valid_members:
             logger.debug("Skipping audio - no members still in channel")
             if cleanup:
-                Path(audio_path).unlink(missing_ok=True)
+                Path(audio_path).unlink(missing_ok=True)  # noqa: ASYNC240
             return
 
     try:
@@ -471,11 +485,11 @@ async def play_queued_audio(
     except discord.ClientException as e:
         logger.error("Discord client error playing audio: %s", e)
         if cleanup:
-            Path(audio_path).unlink(missing_ok=True)
+            Path(audio_path).unlink(missing_ok=True)  # noqa: ASYNC240
     except Exception as e:
         logger.exception("Error in play_queued_audio: %s", e)
         if cleanup:
-            Path(audio_path).unlink(missing_ok=True)
+            Path(audio_path).unlink(missing_ok=True)  # noqa: ASYNC240
 
 
 def queue_audio(
@@ -511,6 +525,13 @@ async def flush_batch(guild_id: int, channel_id: int) -> None:
     valid = [(m, vc) for m, vc in batch if m.voice and m.voice.channel == vc]
     if not valid:
         logger.debug("Batch flush: no members still in channel")
+        # Disconnect if we pre-connected but everyone left
+        vc: discord.VoiceClient | None = discord.utils.get(
+            bot.voice_clients, guild=voice_channel.guild
+        )  # type: ignore[assignment]
+        if vc and vc.is_connected() and vc.channel == voice_channel and not vc.is_playing():
+            await vc.disconnect(force=False)
+            logger.debug("Disconnected pre-connect (no valid members)")
         return
 
     members = [m for m, _ in valid]
@@ -670,12 +691,12 @@ async def on_ready() -> None:
     logger.info("TTS fallback: %s", "enabled" if TTS_FALLBACK_ENABLED else "disabled")
     logger.info("Audio play chance: %.0f%%", AUDIO_PLAY_CHANCE * 100)
     logger.info("Batch window: %.1fs", BATCH_WINDOW_SECONDS)
-    if KOKORO_TTS_URL:
-        logger.info("Kokoro TTS: %s (voice: %s)", KOKORO_TTS_URL, KOKORO_TTS_VOICE)
+    if TTS_API_URL:
+        logger.info("TTS API: %s (model: %s, voice: %s)", TTS_API_URL, TTS_API_MODEL, TTS_API_VOICE)
     else:
-        logger.info("Kokoro TTS: disabled (using espeak fallback)")
-    if TTS_FALLBACK_ENABLED and not KOKORO_TTS_URL and not shutil.which("espeak"):
-        logger.warning("TTS enabled but neither Kokoro nor espeak available")
+        logger.info("TTS API: disabled (using espeak fallback)")
+    if TTS_FALLBACK_ENABLED and not TTS_API_URL and not shutil.which("espeak"):
+        logger.warning("TTS enabled but neither TTS API nor espeak available")
 
     # Initialize queue consumers for all guilds
     for guild in bot.guilds:
@@ -788,6 +809,21 @@ async def handle_voice_join(
             )
         logger.debug("Added %s to batch for channel %s", member.name, voice_channel.name)
 
+        # Cancel any pending idle disconnect by sending a keep-alive sentinel
+        ensure_queue_consumer(guild_id)
+        audio_queues[guild_id].put_nowait(None)
+
+        # Pre-connect to voice so bot bloop merges with user bloop
+        vc: discord.VoiceClient | None = discord.utils.get(
+            bot.voice_clients, guild=member.guild
+        )  # type: ignore[assignment]
+        if vc is None or not vc.is_connected():
+            try:
+                await voice_channel.connect()
+                logger.debug("Pre-connected to %s", voice_channel.name)
+            except Exception:
+                pass  # play_queued_audio handles connection as fallback
+
         # Mark user as announced for this guild
         guild_announced.add(member.id)
 
@@ -820,7 +856,7 @@ async def config_command(ctx: commands.Context) -> None:
     )
 
     # Check default audio
-    if DEFAULT_WALKON_AUDIO and Path(DEFAULT_WALKON_AUDIO).exists():
+    if DEFAULT_WALKON_AUDIO and Path(DEFAULT_WALKON_AUDIO).exists():  # noqa: ASYNC240
         default_status = f"✓ `{DEFAULT_WALKON_AUDIO}`"
     else:
         default_status = "❌ Not configured"
@@ -832,8 +868,8 @@ async def config_command(ctx: commands.Context) -> None:
 
     # Check TTS configuration
     if TTS_FALLBACK_ENABLED:
-        if KOKORO_TTS_URL:
-            tts_status = f"✓ Kokoro TTS\n`{KOKORO_TTS_URL}`\nVoice: `{KOKORO_TTS_VOICE}`"
+        if TTS_API_URL:
+            tts_status = f"✓ TTS API ({TTS_API_MODEL})\n`{TTS_API_URL}`\nVoice: `{TTS_API_VOICE}`"
         elif shutil.which("espeak"):
             tts_status = "✓ espeak (fallback)"
         else:
@@ -963,8 +999,10 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
     """Test audio playback in your current voice channel.
 
     Usage:
-        !testaudio              - Play your walk-on audio (random from list)
-        !testaudio @user        - Play a user's walk-on audio
+        !testaudio              - Play your walk-on audio (chance-based: may play music or TTS)
+        !testaudio @user        - Play a user's walk-on audio (chance-based)
+        !testaudio music [@user] - Always play the audio file, skip chance roll
+        !testaudio tts [@user]  - Always play TTS greeting, skip chance roll
         !testaudio Hello world  - Play TTS with custom text
     """
     # Must be in a guild with voice state
@@ -982,18 +1020,60 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
         await ctx.send("❌ Must be in a regular voice channel (not a stage).")
         return
 
-    # Check if arg is a user mention
+    # Parse subcommand: "music" or "tts" prefix
+    mode: str = ""  # "", "music", or "tts"
+    stripped = arg.strip()
+    for prefix in ("music", "tts"):
+        if stripped.lower() == prefix or stripped.lower().startswith(prefix + " "):
+            mode = prefix
+            arg = stripped[len(prefix):].strip()
+            break
+
+    # Resolve target user from mention or default to author
     target_user: discord.Member | None = None
     if ctx.message.mentions:
         mention = ctx.message.mentions[0]
         if isinstance(mention, discord.Member):
             target_user = mention
         arg = ""  # Clear arg if it was a mention
-    elif not arg:
+    elif not arg or mode:
+        # No text arg (or only had mode prefix) → target is author
         target_user = author
 
-    if target_user:
-        # Play user's walk-on audio
+    if mode == "music":
+        # Force play audio file, skip chance roll
+        assert target_user is not None
+        audio_path = get_user_audio(target_user.id, skip_chance=True)
+        if audio_path:
+            queue_audio(
+                guild_id=ctx.guild.id,  # type: ignore[union-attr]
+                members=[],
+                voice_channel=voice_channel,
+                audio_path=audio_path,
+                cleanup=False,
+            )
+            await ctx.send(f"✓ Playing audio file for {target_user.display_name}")
+        else:
+            await ctx.send(f"❌ No walk-on audio configured for {target_user.display_name}")
+    elif mode == "tts":
+        # Force TTS greeting, skip audio file entirely
+        assert target_user is not None
+        name = get_spoken_name(target_user.id, target_user.display_name)
+        tts_text = get_random_greeting(name)
+        audio_path = generate_tts_audio(tts_text)
+        if audio_path:
+            queue_audio(
+                guild_id=ctx.guild.id,  # type: ignore[union-attr]
+                members=[],
+                voice_channel=voice_channel,
+                audio_path=audio_path,
+                cleanup=True,
+            )
+            await ctx.send(f"✓ Playing TTS for {target_user.display_name}: {tts_text}")
+        else:
+            await ctx.send("❌ Failed to generate TTS audio")
+    elif target_user:
+        # Default behavior: chance-based (may play music or fall through to TTS)
         audio_path = get_user_audio(target_user.id)
         if audio_path:
             queue_audio(
