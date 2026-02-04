@@ -10,12 +10,9 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-    "mypy>=1.13.0",
-    "pyright>=1.1.390",
     "ruff>=0.8.0",
     "sloppylint>=0.1.0",
     "ty>=0.0.1a10",
-    "types-requests>=2.31.0",
 ]
 
 [tool.ruff]
@@ -25,12 +22,3 @@ target-version = "py312"
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "ASYNC"]
 
-[tool.mypy]
-python_version = "3.12"
-warn_return_any = true
-check_untyped_defs = true
-ignore_missing_imports = true
-
-[tool.pyright]
-pythonVersion = "3.12"
-typeCheckingMode = "basic"
