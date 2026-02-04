@@ -181,41 +181,30 @@ def get_ffmpeg_options() -> str | None:
     return f'-af "{",".join(filters)}"' if filters else None
 
 
-def load_audio_mapping() -> dict[str, str | list[str]]:
-    """Load user->audio mapping from JSON file. Values can be string or list."""
-    mapping_path = Path(AUDIO_MAPPING_PATH)
-    if not mapping_path.exists():
-        logger.debug("Audio mapping file not found: %s", AUDIO_MAPPING_PATH)
+def _load_json_mapping(path: Path) -> dict:
+    """Load JSON file and filter out comment keys (starting with _)."""
+    if not path.exists():
         return {}
     try:
-        with open(mapping_path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             mapping = json.load(f)
-            # Filter out comment keys (starting with _)
             return {k: v for k, v in mapping.items() if not k.startswith("_")}
     except json.JSONDecodeError as e:
-        logger.error("Invalid JSON in audio mapping file: %s", e)
+        logger.error("Invalid JSON in %s: %s", path, e)
         return {}
     except OSError as e:
-        logger.error("Failed to read audio mapping file: %s", e)
+        logger.error("Failed to read %s: %s", path, e)
         return {}
+
+
+def load_audio_mapping() -> dict[str, str | list[str]]:
+    """Load user->audio mapping from JSON file. Values can be string or list."""
+    return _load_json_mapping(Path(AUDIO_MAPPING_PATH))
 
 
 def load_pronunciations() -> dict[str, str]:
     """Load user ID -> pronunciation text mapping from JSON file."""
-    pronunciations_path = Path(AUDIO_MAPPING_PATH).parent / "pronunciations.json"
-    if not pronunciations_path.exists():
-        return {}
-    try:
-        with open(pronunciations_path, encoding="utf-8") as f:
-            mapping = json.load(f)
-            # Filter out comment keys (starting with _)
-            return {k: v for k, v in mapping.items() if not k.startswith("_")}
-    except json.JSONDecodeError as e:
-        logger.error("Invalid JSON in pronunciations file: %s", e)
-        return {}
-    except OSError as e:
-        logger.error("Failed to read pronunciations file: %s", e)
-        return {}
+    return _load_json_mapping(Path(AUDIO_MAPPING_PATH).parent / "pronunciations.json")
 
 
 def get_spoken_name(user_id: int, display_name: str) -> str:
@@ -353,6 +342,20 @@ def _generate_espeak_audio(text: str) -> str | None:
 # =============================================================================
 
 
+def _cleanup_temp_audio(audio_path: str) -> None:
+    """Clean up a temporary audio file."""
+    try:
+        Path(audio_path).unlink(missing_ok=True)
+        logger.debug("Cleaned up temp audio file: %s", audio_path)
+    except Exception as e:
+        logger.warning("Failed to clean up temp file %s: %s", audio_path, e)
+
+
+def get_voice_client(guild: discord.Guild) -> discord.VoiceClient | None:
+    """Get the bot's voice client for a guild."""
+    return discord.utils.get(bot.voice_clients, guild=guild)  # type: ignore[return-value]
+
+
 def ensure_queue_consumer(guild_id: int) -> None:
     """Ensure a queue and consumer task exist for a guild."""
     if guild_id not in audio_queues:
@@ -373,9 +376,7 @@ async def audio_queue_consumer(guild_id: int) -> None:
     async def idle_disconnect(guild: discord.Guild) -> None:
         """Disconnect after idle timeout if queue stays empty."""
         await asyncio.sleep(IDLE_DISCONNECT_SECONDS)
-        vc: discord.VoiceClient | None = discord.utils.get(
-            bot.voice_clients, guild=guild
-        )  # type: ignore[assignment]
+        vc = get_voice_client(guild)
         if vc and vc.is_connected() and not vc.is_playing() and queue.empty():
             await vc.disconnect(force=False)
             logger.debug("Disconnected from voice after idle timeout (guild %s)", guild_id)
@@ -406,7 +407,7 @@ async def audio_queue_consumer(guild_id: int) -> None:
                 logger.exception("Error playing queued audio: %s", e)
                 # Clean up temp file on error
                 if cleanup:
-                    Path(audio_path).unlink(missing_ok=True)  # noqa: ASYNC240
+                    _cleanup_temp_audio(audio_path)
             finally:
                 queue.task_done()
 
@@ -438,14 +439,12 @@ async def play_queued_audio(
         if not valid_members:
             logger.debug("Skipping audio - no members still in channel")
             if cleanup:
-                Path(audio_path).unlink(missing_ok=True)  # noqa: ASYNC240
+                _cleanup_temp_audio(audio_path)
             return
 
     try:
         # Get or create voice client
-        vc: discord.VoiceClient | None = discord.utils.get(
-            bot.voice_clients, guild=guild
-        )  # type: ignore[assignment]
+        vc = get_voice_client(guild)
 
         if vc is None or not vc.is_connected():
             vc = await voice_channel.connect()
@@ -462,11 +461,7 @@ async def play_queued_audio(
             if error:
                 logger.error("Playback error: %s", error)
             if cleanup:
-                try:
-                    Path(audio_path).unlink(missing_ok=True)
-                    logger.debug("Cleaned up temp audio file: %s", audio_path)
-                except Exception as e:
-                    logger.warning("Failed to clean up temp file %s: %s", audio_path, e)
+                _cleanup_temp_audio(audio_path)
             bot.loop.call_soon_threadsafe(done.set)
 
         audio_source = discord.FFmpegPCMAudio(
@@ -485,11 +480,11 @@ async def play_queued_audio(
     except discord.ClientException as e:
         logger.error("Discord client error playing audio: %s", e)
         if cleanup:
-            Path(audio_path).unlink(missing_ok=True)  # noqa: ASYNC240
+            _cleanup_temp_audio(audio_path)
     except Exception as e:
         logger.exception("Error in play_queued_audio: %s", e)
         if cleanup:
-            Path(audio_path).unlink(missing_ok=True)  # noqa: ASYNC240
+            _cleanup_temp_audio(audio_path)
 
 
 def queue_audio(
@@ -502,6 +497,43 @@ def queue_audio(
     """Add audio to guild queue. Non-blocking."""
     ensure_queue_consumer(guild_id)
     audio_queues[guild_id].put_nowait((members, voice_channel, audio_path, cleanup))
+
+
+def play_walkon_for_user(
+    member: discord.Member,
+    voice_channel: discord.VoiceChannel,
+    *,
+    skip_chance: bool = False,
+    validate_presence: bool = True,
+) -> str:
+    """Queue single-user walk-on audio (custom file or TTS fallback).
+
+    Returns status: "audio", "tts", "tts_failed", or "none".
+    """
+    guild_id = member.guild.id
+    members = [member] if validate_presence else []
+    audio_path = get_user_audio(member.id, skip_chance=skip_chance)
+    if audio_path:
+        queue_audio(guild_id, members, voice_channel, audio_path, cleanup=False)
+        return "audio"
+    if TTS_FALLBACK_ENABLED:
+        name = get_spoken_name(member.id, member.display_name)
+        tts_text = get_random_greeting(name)
+        audio_path = generate_tts_audio(tts_text)
+        if audio_path:
+            queue_audio(guild_id, members, voice_channel, audio_path, cleanup=True)
+            return "tts"
+        return "tts_failed"
+    return "none"
+
+
+def play_tts_text(voice_channel: discord.VoiceChannel, text: str) -> bool:
+    """Generate and queue TTS for arbitrary text. Returns True on success."""
+    audio_path = generate_tts_audio(text)
+    if not audio_path:
+        return False
+    queue_audio(voice_channel.guild.id, [], voice_channel, audio_path, cleanup=True)
+    return True
 
 
 async def flush_batch(guild_id: int, channel_id: int) -> None:
@@ -526,9 +558,7 @@ async def flush_batch(guild_id: int, channel_id: int) -> None:
     if not valid:
         logger.debug("Batch flush: no members still in channel")
         # Disconnect if we pre-connected but everyone left
-        vc: discord.VoiceClient | None = discord.utils.get(
-            bot.voice_clients, guild=voice_channel.guild
-        )  # type: ignore[assignment]
+        vc = get_voice_client(voice_channel.guild)
         if vc and vc.is_connected() and vc.channel == voice_channel and not vc.is_playing():
             await vc.disconnect(force=False)
             logger.debug("Disconnected pre-connect (no valid members)")
@@ -554,19 +584,13 @@ async def flush_batch(guild_id: int, channel_id: int) -> None:
 
     # Single user → chance-based custom audio or TTS
     member = members[0]
-    audio_path = get_user_audio(member.id)
-    if audio_path:
-        queue_audio(guild_id, [member], voice_channel, audio_path, cleanup=False)
+    result = play_walkon_for_user(member, voice_channel)
+    if result == "audio":
         logger.debug("Queued custom audio for %s", member.name)
-    elif TTS_FALLBACK_ENABLED:
-        name = get_spoken_name(member.id, member.display_name)
-        tts_text = get_random_greeting(name)
-        audio_path = generate_tts_audio(tts_text)
-        if audio_path:
-            queue_audio(guild_id, [member], voice_channel, audio_path, cleanup=True)
-            logger.debug("Queued TTS for %s: %s", member.name, tts_text)
-        else:
-            logger.warning("TTS generation failed for %s", member.name)
+    elif result == "tts":
+        logger.debug("Queued TTS for %s", member.name)
+    elif result == "tts_failed":
+        logger.warning("TTS generation failed for %s", member.name)
 
 
 async def _batch_timer(guild_id: int, channel_id: int) -> None:
@@ -639,34 +663,29 @@ async def handle_test_audio(request: web.Request) -> web.Response:
     if not isinstance(channel, discord.VoiceChannel):
         return web.json_response({"error": "Channel is not a voice channel"}, status=400)
 
-    # Get audio: user's walk-on or TTS
-    response_info: dict[str, str | int] = {}
+    # Get audio: user's walk-on (with TTS fallback) or custom TTS text
     if user_id:
-        audio_path = get_user_audio(user_id)
-        if audio_path is None:
+        member = channel.guild.get_member(user_id)
+        if member is None:
             return web.json_response(
-                {"error": f"No walk-on audio for user {user_id}"}, status=404
+                {"error": f"User {user_id} not found in guild"}, status=404
             )
-        cleanup = False
-        response_info["user"] = user_id
-    else:
-        audio_path = generate_tts_audio(text)
-        if audio_path is None:
+        result = play_walkon_for_user(member, channel, validate_presence=False)
+        if result in ("audio", "tts"):
+            pass  # Queued successfully
+        elif result == "tts_failed":
             return web.json_response({"error": "Failed to generate TTS audio"}, status=500)
-        cleanup = True
-        response_info["text"] = text
-
-    # Queue the audio for playback
-    queue_audio(
-        guild_id=channel.guild.id,
-        members=[],  # No specific member for test
-        voice_channel=channel,
-        audio_path=audio_path,
-        cleanup=cleanup,
-    )
-
-    logger.info("Test audio queued: channel=%s %s", channel_id, response_info)
-    return web.json_response({"status": "queued", "channel": channel_id, **response_info})
+        else:
+            return web.json_response(
+                {"error": f"No walk-on audio configured for user {user_id}"}, status=404
+            )
+        logger.info("Test audio queued: channel=%s user=%s result=%s", channel_id, user_id, result)
+        return web.json_response({"status": "queued", "channel": channel_id, "user": user_id})
+    else:
+        if not play_tts_text(channel, text):
+            return web.json_response({"error": "Failed to generate TTS audio"}, status=500)
+        logger.info("Test audio queued: channel=%s text=%s", channel_id, text)
+        return web.json_response({"status": "queued", "channel": channel_id, "text": text})
 
 
 async def start_http_server() -> None:
@@ -814,9 +833,7 @@ async def handle_voice_join(
         audio_queues[guild_id].put_nowait(None)
 
         # Pre-connect to voice so bot bloop merges with user bloop
-        vc: discord.VoiceClient | None = discord.utils.get(
-            bot.voice_clients, guild=member.guild
-        )  # type: ignore[assignment]
+        vc = get_voice_client(member.guild)
         if vc is None or not vc.is_connected():
             try:
                 await voice_channel.connect()
@@ -1074,29 +1091,18 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
             await ctx.send("❌ Failed to generate TTS audio")
     elif target_user:
         # Default behavior: chance-based (may play music or fall through to TTS)
-        audio_path = get_user_audio(target_user.id)
-        if audio_path:
-            queue_audio(
-                guild_id=ctx.guild.id,  # type: ignore[union-attr]
-                members=[],
-                voice_channel=voice_channel,
-                audio_path=audio_path,
-                cleanup=False,
-            )
+        result = play_walkon_for_user(target_user, voice_channel, validate_presence=False)
+        if result == "audio":
             await ctx.send(f"✓ Playing walk-on audio for {target_user.display_name}")
+        elif result == "tts":
+            await ctx.send(f"✓ Playing TTS walk-on for {target_user.display_name}")
+        elif result == "tts_failed":
+            await ctx.send("❌ Failed to generate TTS audio")
         else:
             await ctx.send(f"❌ No walk-on audio configured for {target_user.display_name}")
     else:
         # Play TTS with custom text
-        audio_path = generate_tts_audio(arg)
-        if audio_path:
-            queue_audio(
-                guild_id=ctx.guild.id,  # type: ignore[union-attr]
-                members=[],
-                voice_channel=voice_channel,
-                audio_path=audio_path,
-                cleanup=True,
-            )
+        if play_tts_text(voice_channel, arg):
             await ctx.send(f"✓ Playing TTS: {arg}")
         else:
             await ctx.send("❌ Failed to generate TTS audio")

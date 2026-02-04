@@ -142,6 +142,11 @@ uv run python hypebot3000.py
 | `!status` | Bot status and latency |
 | `!config` | Current configuration |
 | `!myaudio` | Check your walk-on audio |
+| `!testaudio` | Play your walk-on audio (chance-based: may play music or TTS) |
+| `!testaudio @user` | Play a user's walk-on audio (chance-based) |
+| `!testaudio music [@user]` | Always play the audio file, skip chance roll |
+| `!testaudio tts [@user]` | Always play TTS greeting, skip audio file |
+| `!testaudio Hello world` | Play TTS with custom text |
 | `!test` | Send a test announcement |
 | `!help` | List all commands |
 
@@ -163,9 +168,14 @@ uv run python hypebot3000.py
 | `AUDIO_MAPPING_PATH` | No | `/audio/audio_mapping.json` | Path to user→audio mapping |
 | `DEFAULT_WALKON_AUDIO` | No | - | Default audio for unmapped users |
 | `TTS_FALLBACK_ENABLED` | No | `true` | Enable TTS fallback |
+| `TEXT_ANNOUNCEMENTS_ENABLED` | No | `true` | Enable text embed announcements |
 | `AUDIO_PLAY_CHANCE` | No | `0.33` | Chance custom audio plays (0.0-1.0) |
-| `KOKORO_TTS_URL` | No | - | Kokoro TTS API URL (falls back to espeak) |
-| `KOKORO_TTS_VOICE` | No | `af_bella` | Kokoro voice to use |
+| `BATCH_WINDOW_SECONDS` | No | `0.75` | Wait for simultaneous joins before announcing (0.1-10.0) |
+| `TTS_API_URL` | No | - | OpenAI-compatible TTS API URL (falls back to espeak) |
+| `TTS_API_MODEL` | No | `kokoro` | TTS API model name |
+| `TTS_API_VOICE` | No | `af_bella` | TTS API voice to use |
+| `AUDIO_PADDING_START_MS` | No | `300` | Silence before audio playback (ms) |
+| `AUDIO_PADDING_END_MS` | No | `300` | Silence after audio playback (ms) |
 
 ## License
 
