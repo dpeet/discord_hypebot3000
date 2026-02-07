@@ -1,6 +1,7 @@
 """Discord bot that announces voice channel joins with per-user walk-on audio."""
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -88,7 +89,7 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 announced_users: dict[int, set[int]] = defaultdict(set)
 
 # Queue infrastructure for batched announcements
-# Key: guild_id -> Queue of (members, voice_channel, audio_path, cleanup)
+# Key: guild_id -> Queue of (members, voice_channel, audio_path, cleanup, measurements)
 audio_queues: dict[int, asyncio.Queue] = {}
 queue_consumers: dict[int, asyncio.Task] = {}
 
@@ -99,6 +100,10 @@ batch_timers: dict[tuple[int, int], asyncio.Task] = {}
 
 # Pre-connect tasks - key: guild_id -> Task that resolves to VoiceClient
 _voice_connect_tasks: dict[int, asyncio.Task] = {}
+
+# Two-pass loudnorm cache: audio_path -> {input_i, input_tp, input_lra, input_thresh}
+_loudnorm_cache: dict[str, dict[str, str]] = {}
+LOUDNORM_ANALYSIS_TIMEOUT = 0.5
 
 # Batching configuration
 BATCH_WINDOW_SECONDS = _get_float_env("BATCH_WINDOW_SECONDS", 0.75, min_val=0.1, max_val=10.0)
@@ -174,18 +179,115 @@ def get_batch_greeting(names: list[str]) -> str:
     return template.format(names=formatted)
 
 
-def get_ffmpeg_options() -> str | None:
-    """Build FFmpeg options for loudness normalization and silence padding."""
+def _validate_loudnorm_values(measurements: dict[str, str]) -> bool:
+    """Validate that all loudnorm measurement values are numeric (safe for ffmpeg filter)."""
+    try:
+        for v in measurements.values():
+            float(v)
+        return True
+    except (ValueError, TypeError):
+        return False
+
+
+def get_ffmpeg_options(loudnorm_measurements: dict[str, str] | None = None) -> str | None:
+    """Build FFmpeg options for loudness normalization and silence padding.
+
+    If loudnorm_measurements is provided, uses two-pass (measured) loudnorm.
+    Otherwise falls back to single-pass (estimated) loudnorm.
+    """
     filters = []
     if AUDIO_PADDING_START_MS > 0:
         filters.append(f"adelay=delays={AUDIO_PADDING_START_MS}:all=1")
-    # EBU R128 loudness normalization — keeps all clips at consistent perceived volume
-    filters.append("loudnorm=I=-30:TP=-1.5:LRA=11")
+    if loudnorm_measurements and _validate_loudnorm_values(loudnorm_measurements):
+        # Two-pass: apply exact correction from pass-1 measurements
+        m = loudnorm_measurements
+        filters.append(
+            f"loudnorm=I=-30:TP=-1.5:LRA=11"
+            f":measured_I={m['input_i']}:measured_TP={m['input_tp']}"
+            f":measured_LRA={m['input_lra']}:measured_thresh={m['input_thresh']}"
+            f":linear=true"
+        )
+    else:
+        # Single-pass: estimate on-the-fly (used for TTS and cache misses)
+        filters.append("loudnorm=I=-30:TP=-1.5:LRA=11")
     # Hard limiter safety net for edge cases (very short clips, extreme transients)
     filters.append("alimiter=limit=0.9")
     if AUDIO_PADDING_END_MS > 0:
         filters.append(f"apad=pad_dur={AUDIO_PADDING_END_MS}ms")
     return f'-af "{",".join(filters)}"' if filters else None
+
+
+async def _run_loudnorm_analysis(audio_path: str) -> dict[str, str] | None:
+    """Run ffmpeg loudnorm pass 1 and cache the measurements."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-hide_banner", "-i", audio_path,
+            "-af", "loudnorm=I=-30:TP=-1.5:LRA=11:print_format=json",
+            "-f", "null", "-",
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await proc.communicate()
+        output = stderr.decode(errors="replace")
+        # loudnorm prints JSON block at end of stderr
+        json_start = output.rfind("{")
+        json_end = output.rfind("}") + 1
+        if json_start == -1 or json_end <= json_start:
+            logger.warning("No loudnorm JSON in ffmpeg output for %s", audio_path)
+            return None
+        data = json.loads(output[json_start:json_end])
+        measurements = {
+            "input_i": data["input_i"],
+            "input_tp": data["input_tp"],
+            "input_lra": data["input_lra"],
+            "input_thresh": data["input_thresh"],
+        }
+        _loudnorm_cache[audio_path] = measurements
+        return measurements
+    except (json.JSONDecodeError, KeyError) as e:
+        logger.warning("Failed to parse loudnorm output for %s: %s", audio_path, e)
+        return None
+    except Exception as e:
+        logger.warning("Loudnorm analysis failed for %s: %s", audio_path, e)
+        return None
+
+
+async def analyze_loudness(audio_path: str) -> dict[str, str] | None:
+    """Get loudnorm measurements for an audio file (cached, with timeout fallback)."""
+    audio_path = str(Path(audio_path).resolve())  # noqa: ASYNC240
+    cached = _loudnorm_cache.get(audio_path)
+    if cached is not None:
+        return cached
+    try:
+        return await asyncio.wait_for(
+            _run_loudnorm_analysis(audio_path),
+            timeout=LOUDNORM_ANALYSIS_TIMEOUT,
+        )
+    except TimeoutError:
+        logger.warning("Loudnorm analysis timed out for %s, using single-pass", audio_path)
+        return None
+
+
+async def _warmup_loudnorm_cache() -> None:
+    """Pre-analyze all mapped audio files at startup (no timeout)."""
+    mapping = load_audio_mapping()
+    audio_dir = Path(AUDIO_MAPPING_PATH).parent.resolve()
+    paths: set[str] = set()
+    for audio_files in mapping.values():
+        if isinstance(audio_files, str):
+            audio_files = [audio_files]
+        for f in audio_files:
+            p = (audio_dir / f).resolve()
+            if not p.is_relative_to(audio_dir):
+                logger.warning("Skipping path outside audio dir in mapping: %s", f)
+                continue
+            if p.exists():
+                paths.add(str(p))
+    if not paths:
+        return
+    for path in paths:
+        await _run_loudnorm_analysis(path)
+    logger.info("Pre-analyzed %d files for loudnorm", len(paths))
 
 
 def _load_json_mapping(path: Path) -> dict:
@@ -406,10 +508,10 @@ async def audio_queue_consumer(guild_id: int) -> None:
                 queue.task_done()
                 continue
 
-            members, voice_channel, audio_path, cleanup = item
+            members, voice_channel, audio_path, cleanup, measurements = item
 
             try:
-                await play_queued_audio(members, voice_channel, audio_path, cleanup)
+                await play_queued_audio(members, voice_channel, audio_path, cleanup, measurements)
             except Exception as e:
                 logger.exception("Error playing queued audio: %s", e)
                 # Clean up temp file on error
@@ -435,6 +537,7 @@ async def play_queued_audio(
     voice_channel: discord.VoiceChannel,
     audio_path: str,
     cleanup: bool = False,
+    loudnorm_measurements: dict[str, str] | None = None,
 ) -> None:
     """Play audio from queue. Serialization handled by queue consumer."""
     guild = voice_channel.guild
@@ -485,7 +588,8 @@ async def play_queued_audio(
             bot.loop.call_soon_threadsafe(done.set)
 
         audio_source = discord.FFmpegPCMAudio(
-            audio_path, options=get_ffmpeg_options(), before_options="-loglevel error"
+            audio_path, options=get_ffmpeg_options(loudnorm_measurements),
+            before_options="-loglevel error",
         )
         vc.play(audio_source, after=after_playback)
 
@@ -513,13 +617,16 @@ def queue_audio(
     voice_channel: discord.VoiceChannel,
     audio_path: str,
     cleanup: bool = False,
+    loudnorm_measurements: dict[str, str] | None = None,
 ) -> None:
     """Add audio to guild queue. Non-blocking."""
     ensure_queue_consumer(guild_id)
-    audio_queues[guild_id].put_nowait((members, voice_channel, audio_path, cleanup))
+    audio_queues[guild_id].put_nowait(
+        (members, voice_channel, audio_path, cleanup, loudnorm_measurements)
+    )
 
 
-def play_walkon_for_user(
+async def play_walkon_for_user(
     member: discord.Member,
     voice_channel: discord.VoiceChannel,
     *,
@@ -534,7 +641,11 @@ def play_walkon_for_user(
     members = [member] if validate_presence else []
     audio_path = get_user_audio(member.id, skip_chance=skip_chance)
     if audio_path:
-        queue_audio(guild_id, members, voice_channel, audio_path, cleanup=False)
+        measurements = await analyze_loudness(audio_path)
+        queue_audio(
+            guild_id, members, voice_channel, audio_path,
+            cleanup=False, loudnorm_measurements=measurements,
+        )
         return "audio"
     if TTS_FALLBACK_ENABLED:
         name = get_spoken_name(member.id, member.display_name)
@@ -608,7 +719,7 @@ async def flush_batch(guild_id: int, channel_id: int) -> None:
 
     # Single user → chance-based custom audio or TTS
     member = members[0]
-    result = play_walkon_for_user(member, voice_channel)
+    result = await play_walkon_for_user(member, voice_channel)
     if result == "audio":
         logger.debug("Queued custom audio for %s", member.name)
     elif result == "tts":
@@ -699,7 +810,7 @@ async def handle_test_audio(request: web.Request) -> web.Response:
             return web.json_response(
                 {"error": f"User {user_id} not found in guild"}, status=404
             )
-        result = play_walkon_for_user(member, channel, validate_presence=False)
+        result = await play_walkon_for_user(member, channel, validate_presence=False)
         if result in ("audio", "tts"):
             pass  # Queued successfully
         elif result == "tts_failed":
@@ -750,6 +861,9 @@ async def on_ready() -> None:
     for guild in bot.guilds:
         ensure_queue_consumer(guild.id)
     logger.info("Initialized audio queues for %d guild(s)", len(bot.guilds))
+
+    # Pre-analyze audio files for two-pass loudnorm
+    await _warmup_loudnorm_cache()
 
     # Start HTTP server for test endpoints
     await start_http_server()
@@ -1050,6 +1164,8 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
         !testaudio music [@user] - Always play the audio file, skip chance roll
         !testaudio tts [@user]  - Always play TTS greeting, skip chance roll
         !testaudio file <name>  - Play a specific audio file by filename
+        !testaudio list         - List all audio files
+        !testaudio list [@user] - List a user's configured audio files
         !testaudio Hello world  - Play TTS with custom text
     """
     # Must be in a guild with voice state
@@ -1067,10 +1183,10 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
         await ctx.send("❌ Must be in a regular voice channel (not a stage).")
         return
 
-    # Parse subcommand: "music", "tts", or "file" prefix
-    mode: str = ""  # "", "music", "tts", or "file"
+    # Parse subcommand: "music", "tts", "file", or "list" prefix
+    mode: str = ""  # "", "music", "tts", "file", or "list"
     stripped = arg.strip()
-    for prefix in ("music", "tts", "file"):
+    for prefix in ("music", "tts", "file", "list"):
         if stripped.lower() == prefix or stripped.lower().startswith(prefix + " "):
             mode = prefix
             arg = stripped[len(prefix):].strip()
@@ -1087,27 +1203,65 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
         # No text arg (or only had mode prefix) → target is author
         target_user = author
 
+    if mode == "list":
+        # List audio files — all or for a specific user
+        mapping = load_audio_mapping()
+        if not mapping or not ctx.guild:
+            await ctx.send("❌ No audio mappings configured")
+            return
+        if arg and not ctx.message.mentions:
+            await ctx.send("❌ Use a mention to filter by user: `!testaudio list @user`")
+            return
+        if ctx.message.mentions:
+            # Single user: filter mapping to just that user
+            user = ctx.message.mentions[0]
+            user_audio = mapping.get(str(user.id))
+            if not user_audio:
+                await ctx.send(f"❌ No audio configured for {user.display_name}")
+                return
+            mapping = {str(user.id): user_audio}
+        users = await _resolve_audio_users(ctx.guild, mapping)
+        total_tracks = sum(len(tracks) for _, tracks in users)
+        embed = discord.Embed(
+            title="Audio Library",
+            color=discord.Color.purple(),
+        )
+        for name, tracks in users:
+            embed.add_field(name=name, value="\n".join(tracks), inline=False)
+        embed.set_footer(text=f"{len(users)} users \u00b7 {total_tracks} tracks")
+        await ctx.send(embed=embed)
+        return
+
     if mode == "file":
         # Play a specific audio file by name
         if not arg:
             await ctx.send("❌ Usage: `!testaudio file <filename>`")
             return
-        audio_dir = Path(AUDIO_MAPPING_PATH).parent
+        audio_dir = Path(AUDIO_MAPPING_PATH).parent.resolve()
+        audio_exts = (".mp3", ".wav", ".ogg", ".flac")
         # Try exact match first, then fuzzy match without extension
-        audio_path = audio_dir / arg
-        if not audio_path.exists():
-            matches = [f for f in audio_dir.iterdir() if f.stem.lower() == arg.lower()]
+        audio_path = (audio_dir / arg).resolve()
+        if not audio_path.is_relative_to(audio_dir):
+            await ctx.send("❌ Invalid filename")
+            return
+        if not audio_path.is_file():
+            matches = [
+                f for f in audio_dir.iterdir()
+                if f.is_file() and f.suffix in audio_exts and f.stem.lower() == arg.lower()
+            ]
             if matches:
                 audio_path = matches[0]
-        if not audio_path.exists():
+        if not audio_path.is_file():
             await ctx.send(f"❌ File not found: `{arg}`")
             return
+        measurements = await analyze_loudness(str(audio_path))
         queue_audio(
             guild_id=ctx.guild.id,  # type: ignore[union-attr]
             members=[],
             voice_channel=voice_channel,
             audio_path=str(audio_path),
             cleanup=False,
+            loudnorm_measurements=measurements,
         )
         await ctx.send(f"✓ Playing `{arg}`")
     elif mode == "music":
@@ -1115,12 +1269,14 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
         assert target_user is not None
         audio_path = get_user_audio(target_user.id, skip_chance=True)
         if audio_path:
+            measurements = await analyze_loudness(audio_path)
             queue_audio(
                 guild_id=ctx.guild.id,  # type: ignore[union-attr]
                 members=[],
                 voice_channel=voice_channel,
                 audio_path=audio_path,
                 cleanup=False,
+                loudnorm_measurements=measurements,
             )
             await ctx.send(f"✓ Playing audio file for {target_user.display_name}")
         else:
@@ -1144,7 +1300,7 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
             await ctx.send("❌ Failed to generate TTS audio")
     elif target_user:
         # Default behavior: chance-based (may play music or fall through to TTS)
-        result = play_walkon_for_user(target_user, voice_channel, validate_presence=False)
+        result = await play_walkon_for_user(target_user, voice_channel, validate_presence=False)
         if result == "audio":
             await ctx.send(f"✓ Playing walk-on audio for {target_user.display_name}")
         elif result == "tts":
@@ -1159,6 +1315,24 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
             await ctx.send(f"✓ Playing TTS: {arg}")
         else:
             await ctx.send("❌ Failed to generate TTS audio")
+
+
+async def _resolve_audio_users(
+    guild: discord.Guild, mapping: dict[str, str | list[str]],
+) -> list[tuple[str, list[str]]]:
+    """Resolve user IDs to display names and normalize file lists."""
+    results = []
+    for user_id, audio_files in mapping.items():
+        if isinstance(audio_files, str):
+            audio_files = [audio_files]
+        member = guild.get_member(int(user_id))
+        if not member:
+            with contextlib.suppress(discord.NotFound):
+                member = await guild.fetch_member(int(user_id))
+        name = member.display_name if member else f"Unknown ({user_id})"
+        stems = [Path(f).stem for f in audio_files]
+        results.append((name, stems))
+    return results
 
 
 # Main execution
