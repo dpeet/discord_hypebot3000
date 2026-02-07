@@ -97,6 +97,9 @@ PendingBatch = list[tuple[discord.Member, discord.VoiceChannel]]
 pending_batches: dict[tuple[int, int], PendingBatch] = {}
 batch_timers: dict[tuple[int, int], asyncio.Task] = {}
 
+# Pre-connect tasks - key: guild_id -> Task that resolves to VoiceClient
+_voice_connect_tasks: dict[int, asyncio.Task] = {}
+
 # Batching configuration
 BATCH_WINDOW_SECONDS = _get_float_env("BATCH_WINDOW_SECONDS", 0.75, min_val=0.1, max_val=10.0)
 IDLE_DISCONNECT_SECONDS = 5.0
@@ -443,12 +446,25 @@ async def play_queued_audio(
             return
 
     try:
-        # Get or create voice client
+        # Get or create voice client — await pre-connect task if one is in-flight
         vc = get_voice_client(guild)
+        connect_task = _voice_connect_tasks.pop(guild.id, None)
 
         if vc is None or not vc.is_connected():
-            vc = await voice_channel.connect()
-        elif vc.channel != voice_channel:
+            if connect_task:
+                try:
+                    vc = connect_task.result() if connect_task.done() else await connect_task
+                except BaseException as e:
+                    logger.debug("Pre-connect task failed, connecting directly: %s", e)
+                    # Pre-connect may have succeeded despite the error (stale client)
+                    vc = get_voice_client(guild)
+                    if vc is None or not vc.is_connected():
+                        vc = await voice_channel.connect()
+            else:
+                vc = await voice_channel.connect()
+
+        # Ensure we're in the right channel (user may have switched after pre-connect)
+        if vc.channel != voice_channel:
             await vc.move_to(voice_channel)
 
         # vc is guaranteed non-None at this point
@@ -557,6 +573,10 @@ async def flush_batch(guild_id: int, channel_id: int) -> None:
     valid = [(m, vc) for m, vc in batch if m.voice and m.voice.channel == vc]
     if not valid:
         logger.debug("Batch flush: no members still in channel")
+        # Cancel pre-connect if everyone left before it completed
+        connect_task = _voice_connect_tasks.pop(voice_channel.guild.id, None)
+        if connect_task and not connect_task.done():
+            connect_task.cancel()
         # Disconnect if we pre-connected but everyone left
         vc = get_voice_client(voice_channel.guild)
         if vc and vc.is_connected() and vc.channel == voice_channel and not vc.is_playing():
@@ -610,6 +630,11 @@ def cancel_guild_timers(guild_id: int) -> None:
 
 def cleanup_guild(guild_id: int) -> None:
     """Clean up all state for a guild (on leave/remove)."""
+    # Cancel pre-connect task
+    connect_task = _voice_connect_tasks.pop(guild_id, None)
+    if connect_task and not connect_task.done():
+        connect_task.cancel()
+
     # Cancel timers
     cancel_guild_timers(guild_id)
 
@@ -834,12 +859,12 @@ async def handle_voice_join(
 
         # Pre-connect to voice so bot bloop merges with user bloop
         vc = get_voice_client(member.guild)
-        if vc is None or not vc.is_connected():
-            try:
-                await voice_channel.connect()
-                logger.debug("Pre-connected to %s", voice_channel.name)
-            except Exception:
-                pass  # play_queued_audio handles connection as fallback
+        if (vc is None or not vc.is_connected()) and (
+            guild_id not in _voice_connect_tasks or _voice_connect_tasks[guild_id].done()
+        ):
+            task = asyncio.create_task(voice_channel.connect())
+            task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+            _voice_connect_tasks[guild_id] = task
 
         # Mark user as announced for this guild
         guild_announced.add(member.id)
