@@ -2,7 +2,7 @@
 
 **Status:** Brainstorming — not yet decided on approach
 
-**Current state in code:** Karma jar is partially implemented (replaced `AUDIO_PLAY_CHANCE`) but the math doesn't work well for our actual usage patterns. Needs to be reworked before shipping.
+**Current state in code:** Still using the original flat `AUDIO_PLAY_CHANCE` (default 0.75). No stateful system has been implemented yet. The three options below are candidates to replace it.
 
 ---
 
