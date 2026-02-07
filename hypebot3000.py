@@ -75,7 +75,7 @@ def _get_float_env(name: str, default: float, min_val: float = 0.0, max_val: flo
         return default
 
 
-AUDIO_PLAY_CHANCE = _get_float_env("AUDIO_PLAY_CHANCE", 0.33)
+AUDIO_PLAY_CHANCE = _get_float_env("AUDIO_PLAY_CHANCE", 0.75)
 
 # Bot setup with necessary intents
 intents = discord.Intents.default()
