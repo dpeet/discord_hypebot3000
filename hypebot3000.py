@@ -175,10 +175,14 @@ def get_batch_greeting(names: list[str]) -> str:
 
 
 def get_ffmpeg_options() -> str | None:
-    """Build FFmpeg options for silence padding before/after audio."""
+    """Build FFmpeg options for loudness normalization and silence padding."""
     filters = []
     if AUDIO_PADDING_START_MS > 0:
         filters.append(f"adelay=delays={AUDIO_PADDING_START_MS}:all=1")
+    # EBU R128 loudness normalization — keeps all clips at consistent perceived volume
+    filters.append("loudnorm=I=-30:TP=-1.5:LRA=11")
+    # Hard limiter safety net for edge cases (very short clips, extreme transients)
+    filters.append("alimiter=limit=0.9")
     if AUDIO_PADDING_END_MS > 0:
         filters.append(f"apad=pad_dur={AUDIO_PADDING_END_MS}ms")
     return f'-af "{",".join(filters)}"' if filters else None
@@ -1045,6 +1049,7 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
         !testaudio @user        - Play a user's walk-on audio (chance-based)
         !testaudio music [@user] - Always play the audio file, skip chance roll
         !testaudio tts [@user]  - Always play TTS greeting, skip chance roll
+        !testaudio file <name>  - Play a specific audio file by filename
         !testaudio Hello world  - Play TTS with custom text
     """
     # Must be in a guild with voice state
@@ -1062,10 +1067,10 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
         await ctx.send("❌ Must be in a regular voice channel (not a stage).")
         return
 
-    # Parse subcommand: "music" or "tts" prefix
-    mode: str = ""  # "", "music", or "tts"
+    # Parse subcommand: "music", "tts", or "file" prefix
+    mode: str = ""  # "", "music", "tts", or "file"
     stripped = arg.strip()
-    for prefix in ("music", "tts"):
+    for prefix in ("music", "tts", "file"):
         if stripped.lower() == prefix or stripped.lower().startswith(prefix + " "):
             mode = prefix
             arg = stripped[len(prefix):].strip()
@@ -1082,7 +1087,30 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
         # No text arg (or only had mode prefix) → target is author
         target_user = author
 
-    if mode == "music":
+    if mode == "file":
+        # Play a specific audio file by name
+        if not arg:
+            await ctx.send("❌ Usage: `!testaudio file <filename>`")
+            return
+        audio_dir = Path(AUDIO_MAPPING_PATH).parent
+        # Try exact match first, then fuzzy match without extension
+        audio_path = audio_dir / arg
+        if not audio_path.exists():
+            matches = [f for f in audio_dir.iterdir() if f.stem.lower() == arg.lower()]
+            if matches:
+                audio_path = matches[0]
+        if not audio_path.exists():
+            await ctx.send(f"❌ File not found: `{arg}`")
+            return
+        queue_audio(
+            guild_id=ctx.guild.id,  # type: ignore[union-attr]
+            members=[],
+            voice_channel=voice_channel,
+            audio_path=str(audio_path),
+            cleanup=False,
+        )
+        await ctx.send(f"✓ Playing `{arg}`")
+    elif mode == "music":
         # Force play audio file, skip chance roll
         assert target_user is not None
         audio_path = get_user_audio(target_user.id, skip_chance=True)
