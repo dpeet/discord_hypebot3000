@@ -497,8 +497,8 @@ async def _probe_duration(path: str) -> float | None:
     except TimeoutError:
         logger.warning("ffprobe timed out for %s", path)
         with contextlib.suppress(ProcessLookupError):
-            proc.kill()
-            await proc.wait()
+            proc.kill()  # pyright: ignore[reportPossiblyUnboundVariable]
+            await proc.wait()  # pyright: ignore[reportPossiblyUnboundVariable]
         return None
     except Exception as e:
         logger.warning("Failed to probe duration for %s: %s", path, e)
@@ -584,8 +584,8 @@ async def mix_tts_with_nfl(
     except TimeoutError:
         logger.error("FFmpeg mix timed out")
         with contextlib.suppress(ProcessLookupError):
-            proc.kill()
-            await proc.wait()
+            proc.kill()  # pyright: ignore[reportPossiblyUnboundVariable]
+            await proc.wait()  # pyright: ignore[reportPossiblyUnboundVariable]
         Path(out_path).unlink(missing_ok=True)  # noqa: ASYNC240
         return None
     except Exception as e:
@@ -715,8 +715,8 @@ async def _generate_espeak_audio(text: str) -> str | None:
     except TimeoutError:
         logger.error("espeak timed out")
         with contextlib.suppress(ProcessLookupError):
-            proc.kill()  # proc is always bound here (timeout is on communicate())
-            await proc.wait()
+            proc.kill()  # pyright: ignore[reportPossiblyUnboundVariable]
+            await proc.wait()  # pyright: ignore[reportPossiblyUnboundVariable]
         Path(temp_path).unlink(missing_ok=True)  # noqa: ASYNC240
         return None
     except Exception as e:
