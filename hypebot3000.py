@@ -2,12 +2,12 @@
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
 import random
 import shutil
-import subprocess
 import sys
 import tempfile
 from collections import defaultdict
@@ -43,7 +43,12 @@ AUDIO_MAPPING_PATH = os.getenv("AUDIO_MAPPING_PATH", "/audio/audio_mapping.json"
 DEFAULT_WALKON_AUDIO = os.getenv("DEFAULT_WALKON_AUDIO")
 TTS_FALLBACK_ENABLED = os.getenv("TTS_FALLBACK_ENABLED", "true").lower() in ("true", "1", "yes")
 
-# TTS API configuration (OpenAI-compatible: Kokoro, Qwen3-TTS, etc.)
+# Qwen3-TTS with custom voice (primary TTS — sports-caster announcer)
+QWEN_TTS_URL = os.getenv("QWEN_TTS_URL", "")
+QWEN_TTS_VOICE = os.getenv("QWEN_TTS_VOICE", "sports-caster")
+QWEN_TTS_MODEL = os.getenv("QWEN_TTS_MODEL", "qwen3-tts")
+
+# Kokoro TTS (secondary TTS fallback)
 TTS_API_URL = os.getenv("TTS_API_URL", "")
 TTS_API_VOICE = os.getenv("TTS_API_VOICE", "af_bella")
 TTS_API_MODEL = os.getenv("TTS_API_MODEL", "kokoro")
@@ -76,7 +81,10 @@ def _get_float_env(name: str, default: float, min_val: float = 0.0, max_val: flo
         return default
 
 
-AUDIO_PLAY_CHANCE = _get_float_env("AUDIO_PLAY_CHANCE", 0.75)
+# Weighted random audio type selection (must sum to ~1.0, normalized at use)
+AUDIO_WEIGHT_CUSTOM = _get_float_env("AUDIO_WEIGHT_CUSTOM", 0.50)
+AUDIO_WEIGHT_NFL = _get_float_env("AUDIO_WEIGHT_NFL", 0.30)
+AUDIO_WEIGHT_TTS = _get_float_env("AUDIO_WEIGHT_TTS", 0.20)
 
 # Bot setup with necessary intents
 intents = discord.Intents.default()
@@ -89,7 +97,7 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 announced_users: dict[int, set[int]] = defaultdict(set)
 
 # Queue infrastructure for batched announcements
-# Key: guild_id -> Queue of (members, voice_channel, audio_path, cleanup, measurements)
+# Key: guild_id -> Queue of (members, channel, path, cleanup, measurements, skip_loudnorm)
 audio_queues: dict[int, asyncio.Queue] = {}
 queue_consumers: dict[int, asyncio.Task] = {}
 
@@ -150,6 +158,73 @@ def get_random_greeting(name: str) -> str:
     return template.format(name=name)
 
 
+# TTS pre-generation cache: audio/tts_cache/{user_id}/{index:02d}.mp3
+TTS_CACHE_DIR = Path(AUDIO_MAPPING_PATH).parent / "tts_cache"
+
+
+def get_cached_tts(user_id: int) -> tuple[str, str] | None:
+    """Pick a random cached TTS MP3 for a user. Returns (path, greeting_text) or None."""
+    user_dir = TTS_CACHE_DIR / str(user_id)
+    if not user_dir.is_dir():
+        return None
+    mp3s = list(user_dir.glob("*.mp3"))
+    if not mp3s:
+        return None
+    chosen = random.choice(mp3s)
+    # Reconstruct greeting text from filename index (best-effort for logging)
+    try:
+        idx = int(chosen.stem)
+        if 0 <= idx < len(GREETING_TEMPLATES):
+            pronunciations = load_pronunciations()
+            entry = pronunciations.get(str(user_id))
+            name = entry.get("pronunciation", "") if isinstance(entry, dict) else ""
+            greeting = GREETING_TEMPLATES[idx].format(name=name) if name else f"(cached #{idx})"
+        else:
+            greeting = f"(cached #{chosen.stem})"
+    except (ValueError, KeyError):
+        greeting = f"(cached {chosen.name})"
+    return str(chosen), greeting
+
+
+def _compute_cache_hash() -> str:
+    """SHA256 of templates + pronunciations for staleness detection."""
+    h = hashlib.sha256()
+    h.update(json.dumps(GREETING_TEMPLATES, sort_keys=True).encode())
+    pron_path = Path(AUDIO_MAPPING_PATH).parent / "pronunciations.json"
+    if pron_path.exists():
+        h.update(pron_path.read_bytes())
+    return h.hexdigest()[:16]
+
+
+def _check_tts_cache_staleness() -> None:
+    """Check if TTS cache exists and matches current templates/pronunciations."""
+    meta_path = TTS_CACHE_DIR / ".cache_meta.json"
+    if not TTS_CACHE_DIR.is_dir():
+        logger.info("TTS cache: not found (real-time TTS will be used)")
+        return
+    if not meta_path.exists():
+        logger.warning("TTS cache: dir exists but no .cache_meta.json (incomplete generation?)")
+        return
+    try:
+        with open(meta_path, encoding="utf-8") as f:
+            meta = json.load(f)
+    except (json.JSONDecodeError, OSError) as e:
+        logger.warning("TTS cache: failed to read .cache_meta.json: %s", e)
+        return
+    current_hash = _compute_cache_hash()
+    cached_hash = meta.get("hash", "")
+    clip_count = meta.get("clips", 0)
+    generated = meta.get("generated", "unknown")
+    if current_hash != cached_hash:
+        logger.warning(
+            "TTS cache is STALE (hash %s != %s). Cached audio still works but may not match "
+            "current templates/pronunciations. Re-run generate_tts_cache.py to update.",
+            cached_hash[:8], current_hash[:8],
+        )
+    else:
+        logger.info("TTS cache: valid (%d clips, generated %s)", clip_count, generated)
+
+
 # Multi-user greeting templates for batched announcements
 MULTI_GREETING_TEMPLATES = [
     "{names} have arrived",
@@ -189,27 +264,32 @@ def _validate_loudnorm_values(measurements: dict[str, str]) -> bool:
         return False
 
 
-def get_ffmpeg_options(loudnorm_measurements: dict[str, str] | None = None) -> str | None:
+def get_ffmpeg_options(
+    loudnorm_measurements: dict[str, str] | None = None,
+    skip_loudnorm: bool = False,
+) -> str | None:
     """Build FFmpeg options for loudness normalization and silence padding.
 
     If loudnorm_measurements is provided, uses two-pass (measured) loudnorm.
     Otherwise falls back to single-pass (estimated) loudnorm.
+    skip_loudnorm=True skips loudnorm (for pre-mixed audio that's already normalized).
     """
     filters = []
     if AUDIO_PADDING_START_MS > 0:
         filters.append(f"adelay=delays={AUDIO_PADDING_START_MS}:all=1")
-    if loudnorm_measurements and _validate_loudnorm_values(loudnorm_measurements):
-        # Two-pass: apply exact correction from pass-1 measurements
-        m = loudnorm_measurements
-        filters.append(
-            f"loudnorm=I=-30:TP=-1.5:LRA=11"
-            f":measured_I={m['input_i']}:measured_TP={m['input_tp']}"
-            f":measured_LRA={m['input_lra']}:measured_thresh={m['input_thresh']}"
-            f":linear=true"
-        )
-    else:
-        # Single-pass: estimate on-the-fly (used for TTS and cache misses)
-        filters.append("loudnorm=I=-30:TP=-1.5:LRA=11")
+    if not skip_loudnorm:
+        if loudnorm_measurements and _validate_loudnorm_values(loudnorm_measurements):
+            # Two-pass: apply exact correction from pass-1 measurements
+            m = loudnorm_measurements
+            filters.append(
+                f"loudnorm=I=-30:TP=-1.5:LRA=11"
+                f":measured_I={m['input_i']}:measured_TP={m['input_tp']}"
+                f":measured_LRA={m['input_lra']}:measured_thresh={m['input_thresh']}"
+                f":linear=true"
+            )
+        else:
+            # Single-pass: estimate on-the-fly (used for TTS and cache misses)
+            filters.append("loudnorm=I=-30:TP=-1.5:LRA=11")
     # Hard limiter safety net for edge cases (very short clips, extreme transients)
     filters.append("alimiter=limit=0.9")
     if AUDIO_PADDING_END_MS > 0:
@@ -219,6 +299,7 @@ def get_ffmpeg_options(loudnorm_measurements: dict[str, str] | None = None) -> s
 
 async def _run_loudnorm_analysis(audio_path: str) -> dict[str, str] | None:
     """Run ffmpeg loudnorm pass 1 and cache the measurements."""
+    proc: asyncio.subprocess.Process | None = None
     try:
         proc = await asyncio.create_subprocess_exec(
             "ffmpeg", "-hide_banner", "-i", audio_path,
@@ -250,6 +331,11 @@ async def _run_loudnorm_analysis(audio_path: str) -> dict[str, str] | None:
     except Exception as e:
         logger.warning("Loudnorm analysis failed for %s: %s", audio_path, e)
         return None
+    finally:
+        if proc is not None and proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+                await proc.wait()
 
 
 async def analyze_loudness(audio_path: str) -> dict[str, str] | None:
@@ -269,10 +355,12 @@ async def analyze_loudness(audio_path: str) -> dict[str, str] | None:
 
 
 async def _warmup_loudnorm_cache() -> None:
-    """Pre-analyze all mapped audio files at startup (no timeout)."""
-    mapping = load_audio_mapping()
+    """Pre-analyze all mapped audio and NFL theme files at startup (no timeout)."""
     audio_dir = Path(AUDIO_MAPPING_PATH).parent.resolve()
     paths: set[str] = set()
+
+    # Walk-on files from audio_mapping.json
+    mapping = load_audio_mapping()
     for audio_files in mapping.values():
         if isinstance(audio_files, str):
             audio_files = [audio_files]
@@ -283,6 +371,13 @@ async def _warmup_loudnorm_cache() -> None:
                 continue
             if p.exists():
                 paths.add(str(p))
+
+    # NFL theme files from nfl_themes.json
+    for theme in load_nfl_themes():
+        p = Path(theme["file"]).resolve()  # noqa: ASYNC240
+        if p.exists():
+            paths.add(str(p))
+
     if not paths:
         return
     for path in paths:
@@ -325,16 +420,197 @@ def get_spoken_name(user_id: int, display_name: str) -> str:
     return display_name
 
 
-def get_user_audio(user_id: int, *, skip_chance: bool = False) -> str | None:
-    """Get audio file path for a user, with random selection and chance-based skip.
+def load_nfl_themes() -> list[dict]:
+    """Load NFL theme config from nfl_themes.json."""
+    path = Path(AUDIO_MAPPING_PATH).parent / "nfl_themes.json"
+    if not path.exists():
+        return []
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (json.JSONDecodeError, OSError) as e:
+        logger.error("Failed to load nfl_themes.json: %s", e)
+        return []
+    audio_dir = path.parent.resolve()
+    themes = []
+    for entry in data.get("files", []):
+        filepath = entry.get("file", "")
+        resolved = (audio_dir / filepath).resolve()
+        if not resolved.is_relative_to(audio_dir):
+            logger.warning("NFL theme path traversal rejected: %s", filepath)
+            continue
+        if not resolved.is_file():
+            logger.warning("NFL theme not found: %s", filepath)
+            continue
+        # Validate trim: must be [start, end] with end > start >= 0
+        trim = entry.get("trim", [0, 10])
+        if (
+            not isinstance(trim, list)
+            or len(trim) != 2
+            or not all(isinstance(v, int | float) for v in trim)
+            or trim[0] < 0
+            or trim[1] <= trim[0]
+        ):
+            logger.warning("NFL theme %s: invalid trim %r, using [0, 10]", filepath, trim)
+            trim = [0, 10]
+        themes.append({"file": str(resolved), "trim": trim})
+    return themes
 
-    If user has mapped audio files (list or single string):
-    - Random selection from list of valid (existing) files
-    - Chance-based skip to TTS (only if TTS fallback is enabled)
-    Falls back to DEFAULT_WALKON_AUDIO if no valid custom audio.
 
-    Args:
-        skip_chance: If True, skip the random chance roll and always return audio.
+def get_random_nfl_theme() -> tuple[str, list[float]] | None:
+    """Pick a random NFL theme. Returns (path, [start, end]) or None."""
+    themes = load_nfl_themes()
+    if not themes:
+        return None
+    theme = random.choice(themes)
+    return theme["file"], theme["trim"]
+
+
+def select_audio_type(has_custom: bool) -> str:
+    """Weighted random selection of audio type: 'custom', 'nfl', or 'tts'.
+
+    For users without custom audio, redistributes custom weight proportionally.
+    """
+    if has_custom:
+        types = ["custom", "nfl", "tts"]
+        weights = [AUDIO_WEIGHT_CUSTOM, AUDIO_WEIGHT_NFL, AUDIO_WEIGHT_TTS]
+    else:
+        # No custom option — redistribute proportionally
+        types = ["nfl", "tts"]
+        weights = [AUDIO_WEIGHT_NFL, AUDIO_WEIGHT_TTS]
+    if not any(weights):
+        return random.choice(types)
+    return random.choices(types, weights=weights, k=1)[0]
+
+
+async def _probe_duration(path: str) -> float | None:
+    """Get audio duration in seconds via ffprobe."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", path,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
+        return float(stdout.decode().strip())
+    except TimeoutError:
+        logger.warning("ffprobe timed out for %s", path)
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+            await proc.wait()
+        return None
+    except Exception as e:
+        logger.warning("Failed to probe duration for %s: %s", path, e)
+        return None
+
+
+async def mix_tts_with_nfl(
+    tts_path: str,
+    nfl_path: str,
+    trim: list[float],
+    nfl_loudnorm: dict[str, str] | None = None,
+) -> str | None:
+    """Pre-mix TTS greeting with NFL background audio using FFmpeg amix.
+
+    TTS is end-aligned with 2s padding: NFL plays ~6s before TTS starts,
+    TTS speaks, then 2s of music-only outro before fadeout.
+    Returns path to mixed temp WAV file, or None on failure.
+    """
+    fd, out_path = tempfile.mkstemp(suffix=".wav")
+    os.close(fd)
+
+    trim_start, trim_end = trim[0], trim[1]
+    nfl_duration = trim_end - trim_start
+    fade_out_start = max(0, nfl_duration - 2)
+
+    # Calculate end-aligned TTS delay: pad TTS with 2s silence, align to end of NFL
+    tts_dur = await _probe_duration(tts_path)
+    if tts_dur:
+        tts_effective = tts_dur + 2.0  # TTS + 2s outro padding
+        delay_ms = int(max(0, (nfl_duration - tts_effective)) * 1000)
+    else:
+        delay_ms = 6000  # Fallback: 6s fixed delay if probe fails
+
+    # Build NFL background filter chain
+    nfl_filters = [
+        f"atrim=start={trim_start}:end={trim_end}",
+        "asetpts=PTS-STARTPTS",
+        "afade=t=in:d=0.5",
+        f"afade=t=out:st={fade_out_start}:d=2",
+    ]
+    if nfl_loudnorm and _validate_loudnorm_values(nfl_loudnorm):
+        m = nfl_loudnorm
+        nfl_filters.append(
+            f"loudnorm=I=-30:TP=-1.5:LRA=11"
+            f":measured_I={m['input_i']}:measured_TP={m['input_tp']}"
+            f":measured_LRA={m['input_lra']}:measured_thresh={m['input_thresh']}"
+            f":linear=true"
+        )
+    else:
+        nfl_filters.append("loudnorm=I=-30:TP=-1.5:LRA=11")
+    nfl_filters.append("volume=1.0")
+
+    filter_complex = (
+        f"[1:a]{','.join(nfl_filters)}[bg];"
+        f"[0:a]apad=pad_dur=2[tts_pad];"
+        f"[tts_pad]adelay={delay_ms}|{delay_ms}[tts];"
+        f"[tts][bg]amix=inputs=2:duration=longest:dropout_transition=2[out]"
+    )
+
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error",
+        "-i", tts_path,
+        "-i", nfl_path,
+        "-filter_complex", filter_complex,
+        "-map", "[out]",
+        "-ar", "48000", "-ac", "2",
+        "-y", out_path,
+    ]
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
+        if proc.returncode != 0:
+            logger.error("FFmpeg mix failed: %s", stderr.decode(errors="replace"))
+            Path(out_path).unlink(missing_ok=True)  # noqa: ASYNC240
+            return None
+        logger.info("Mixed TTS + NFL audio: %s", out_path)
+        return out_path
+    except TimeoutError:
+        logger.error("FFmpeg mix timed out")
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+            await proc.wait()
+        Path(out_path).unlink(missing_ok=True)  # noqa: ASYNC240
+        return None
+    except Exception as e:
+        logger.error("FFmpeg mix error: %s", e)
+        Path(out_path).unlink(missing_ok=True)  # noqa: ASYNC240
+        return None
+
+
+def user_has_custom_audio(user_id: int) -> bool:
+    """Check if a user has any valid custom audio files mapped."""
+    mapping = load_audio_mapping()
+    audio_files = mapping.get(str(user_id))
+    if not audio_files:
+        return False
+    if isinstance(audio_files, str):
+        audio_files = [audio_files]
+    audio_dir = Path(AUDIO_MAPPING_PATH).parent
+    return any((audio_dir / f).exists() for f in audio_files)
+
+
+def get_user_audio(user_id: int) -> str | None:
+    """Get audio file path for a user, with random selection from mapped files.
+
+    Returns path to a random valid audio file for the user, or DEFAULT_WALKON_AUDIO,
+    or None if no audio is available.
     """
     mapping = load_audio_mapping()
     audio_files = mapping.get(str(user_id))
@@ -349,11 +625,6 @@ def get_user_audio(user_id: int, *, skip_chance: bool = False) -> str | None:
         valid_files = [f for f in audio_files if (audio_dir / f).exists()]
 
         if valid_files:
-            # Apply chance-based skip only if TTS fallback is available
-            if not skip_chance and TTS_FALLBACK_ENABLED and random.random() >= AUDIO_PLAY_CHANCE:
-                logger.debug("Skipped custom audio by chance for user %s", user_id)
-                return None  # Will fall through to TTS
-
             chosen = random.choice(valid_files)
             return str(audio_dir / chosen)
         else:
@@ -369,80 +640,88 @@ def get_user_audio(user_id: int, *, skip_chance: bool = False) -> str | None:
     return None
 
 
-def generate_tts_audio(text: str) -> str | None:
-    """Generate TTS audio using TTS API, fallback to espeak."""
-    # Try TTS API first if configured
+async def generate_tts_audio(text: str) -> str | None:
+    """Generate TTS audio for real-time use. Cascade: Kokoro → espeak.
+
+    Qwen3-TTS is too slow for real-time (~30s on CPU). Pre-generated Qwen
+    clips are served from the TTS cache; this function handles cache misses.
+    """
     if TTS_API_URL:
-        result = _generate_tts_api_audio(text)
+        result = await _generate_openai_tts(text, TTS_API_URL, TTS_API_MODEL, TTS_API_VOICE)
         if result:
             return result
-        logger.warning("TTS API failed, falling back to espeak")
+        logger.warning("Kokoro TTS failed, falling back to espeak")
 
-    return _generate_espeak_audio(text)
+    return await _generate_espeak_audio(text)
 
 
-def _generate_tts_api_audio(text: str) -> str | None:
-    """Generate TTS audio using OpenAI-compatible TTS API."""
-    import requests
+async def _generate_openai_tts(text: str, url: str, model: str, voice: str) -> str | None:
+    """Generate TTS audio using an OpenAI-compatible TTS API (non-blocking)."""
+    import aiohttp
 
     try:
-        response = requests.post(
-            f"{TTS_API_URL}/v1/audio/speech",
+        async with aiohttp.ClientSession() as session, session.post(
+            f"{url}/v1/audio/speech",
             json={
-                "model": TTS_API_MODEL,
-                "voice": TTS_API_VOICE,
+                "model": model,
+                "voice": voice,
                 "input": text,
                 "response_format": "wav",
             },
-            timeout=30,
-        )
+            timeout=aiohttp.ClientTimeout(total=30),
+        ) as response:
+            if response.status == 200:
+                fd, temp_path = tempfile.mkstemp(suffix=".wav")
+                os.close(fd)
+                data = await response.read()
+                with open(temp_path, "wb") as f:  # noqa: ASYNC230
+                    f.write(data)
+                logger.info("Generated TTS audio (%s/%s): %s", model, voice, text)
+                return temp_path
 
-        if response.status_code == 200:
-            fd, temp_path = tempfile.mkstemp(suffix=".wav")
-            os.close(fd)
-            with open(temp_path, "wb") as f:
-                f.write(response.content)
-            logger.info("Generated TTS API audio for: %s", text)
-            return temp_path
+            logger.warning("TTS API %s returned status %s", url, response.status)
+            return None
 
-        logger.warning("TTS API returned status %s", response.status_code)
+    except (aiohttp.ClientError, TimeoutError) as e:
+        logger.warning("TTS API %s unavailable: %s", url, e)
         return None
 
-    except requests.RequestException as e:
-        logger.warning("TTS API unavailable: %s", e)
-        return None
 
-
-def _generate_espeak_audio(text: str) -> str | None:
+async def _generate_espeak_audio(text: str) -> str | None:
     """Fallback TTS using espeak."""
     if not shutil.which("espeak"):
         logger.warning("espeak not found - TTS fallback unavailable")
         return None
 
+    fd, temp_path = tempfile.mkstemp(suffix=".wav")
+    os.close(fd)
+
     try:
-        fd, temp_path = tempfile.mkstemp(suffix=".wav")
-        os.close(fd)
-
-        result = subprocess.run(
-            ["espeak", "-w", temp_path, "-s", "150", text],
-            capture_output=True,
-            text=True,
-            timeout=10,
+        proc = await asyncio.create_subprocess_exec(
+            "espeak", "-w", temp_path, "-s", "150", text,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
         )
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=10)
 
-        if result.returncode != 0:
-            logger.error("espeak failed: %s", result.stderr)
-            Path(temp_path).unlink(missing_ok=True)
+        if proc.returncode != 0:
+            logger.error("espeak failed: %s", stderr.decode(errors="replace"))
+            Path(temp_path).unlink(missing_ok=True)  # noqa: ASYNC240
             return None
 
         logger.debug("Generated espeak TTS audio: %s", temp_path)
         return temp_path
 
-    except subprocess.TimeoutExpired:
+    except TimeoutError:
         logger.error("espeak timed out")
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()  # proc is always bound here (timeout is on communicate())
+            await proc.wait()
+        Path(temp_path).unlink(missing_ok=True)  # noqa: ASYNC240
         return None
     except Exception as e:
         logger.exception("Failed to generate espeak TTS audio: %s", e)
+        Path(temp_path).unlink(missing_ok=True)  # noqa: ASYNC240
         return None
 
 
@@ -508,10 +787,12 @@ async def audio_queue_consumer(guild_id: int) -> None:
                 queue.task_done()
                 continue
 
-            members, voice_channel, audio_path, cleanup, measurements = item
+            members, voice_channel, audio_path, cleanup, measurements, skip_loudnorm = item
 
             try:
-                await play_queued_audio(members, voice_channel, audio_path, cleanup, measurements)
+                await play_queued_audio(
+                    members, voice_channel, audio_path, cleanup, measurements, skip_loudnorm,
+                )
             except Exception as e:
                 logger.exception("Error playing queued audio: %s", e)
                 # Clean up temp file on error
@@ -538,6 +819,7 @@ async def play_queued_audio(
     audio_path: str,
     cleanup: bool = False,
     loudnorm_measurements: dict[str, str] | None = None,
+    skip_loudnorm: bool = False,
 ) -> None:
     """Play audio from queue. Serialization handled by queue consumer."""
     guild = voice_channel.guild
@@ -587,8 +869,8 @@ async def play_queued_audio(
                 _cleanup_temp_audio(audio_path)
             bot.loop.call_soon_threadsafe(done.set)
 
-        audio_source = discord.FFmpegPCMAudio(
-            audio_path, options=get_ffmpeg_options(loudnorm_measurements),
+        audio_source = discord.FFmpegOpusAudio(
+            audio_path, options=get_ffmpeg_options(loudnorm_measurements, skip_loudnorm),
             before_options="-loglevel error",
         )
         vc.play(audio_source, after=after_playback)
@@ -618,11 +900,12 @@ def queue_audio(
     audio_path: str,
     cleanup: bool = False,
     loudnorm_measurements: dict[str, str] | None = None,
+    skip_loudnorm: bool = False,
 ) -> None:
     """Add audio to guild queue. Non-blocking."""
     ensure_queue_consumer(guild_id)
     audio_queues[guild_id].put_nowait(
-        (members, voice_channel, audio_path, cleanup, loudnorm_measurements)
+        (members, voice_channel, audio_path, cleanup, loudnorm_measurements, skip_loudnorm)
     )
 
 
@@ -630,37 +913,89 @@ async def play_walkon_for_user(
     member: discord.Member,
     voice_channel: discord.VoiceChannel,
     *,
-    skip_chance: bool = False,
+    force_type: str = "",
     validate_presence: bool = True,
 ) -> str:
-    """Queue single-user walk-on audio (custom file or TTS fallback).
+    """Queue single-user walk-on audio with weighted type selection.
 
-    Returns status: "audio", "tts", "tts_failed", or "none".
+    Audio types: custom music, NFL intro (TTS + NFL background), or plain TTS.
+    force_type: "custom", "nfl", or "tts" to override weighted selection.
+
+    Returns status: "audio", "nfl", "tts", "tts_failed", or "none".
     """
     guild_id = member.guild.id
     members = [member] if validate_presence else []
-    audio_path = get_user_audio(member.id, skip_chance=skip_chance)
-    if audio_path:
-        measurements = await analyze_loudness(audio_path)
-        queue_audio(
-            guild_id, members, voice_channel, audio_path,
-            cleanup=False, loudnorm_measurements=measurements,
-        )
-        return "audio"
-    if TTS_FALLBACK_ENABLED:
+    has_custom = user_has_custom_audio(member.id)
+
+    audio_type = force_type or select_audio_type(has_custom)
+
+    # When TTS is disabled, nfl/tts types can't work — fall back to custom
+    if not TTS_FALLBACK_ENABLED and audio_type in ("nfl", "tts") and has_custom:
+        audio_type = "custom"
+
+    if audio_type == "custom" and has_custom:
+        audio_path = get_user_audio(member.id)
+        if audio_path:
+            measurements = await analyze_loudness(audio_path)
+            queue_audio(
+                guild_id, members, voice_channel, audio_path,
+                cleanup=False, loudnorm_measurements=measurements,
+            )
+            return "audio"
+        # Fall through to NFL if custom audio somehow failed
+        audio_type = "nfl"
+
+    if audio_type == "nfl":
+        nfl = get_random_nfl_theme()
+        if nfl and TTS_FALLBACK_ENABLED:
+            nfl_path, trim = nfl
+            # Try cached TTS first, fall back to real-time generation
+            cached = get_cached_tts(member.id)
+            if cached:
+                tts_path, tts_text = cached
+                cleanup_tts = False
+                logger.info("Using cached TTS for NFL: %s", tts_text)
+            else:
+                name = get_spoken_name(member.id, member.display_name)
+                tts_text = get_random_greeting(name)
+                tts_path = await generate_tts_audio(tts_text)
+                cleanup_tts = True
+            if tts_path:
+                nfl_measurements = await analyze_loudness(nfl_path)
+                mixed = await mix_tts_with_nfl(tts_path, nfl_path, trim, nfl_measurements)
+                if cleanup_tts:
+                    _cleanup_temp_audio(tts_path)
+                if mixed:
+                    queue_audio(
+                        guild_id, members, voice_channel, mixed,
+                        cleanup=True, skip_loudnorm=True,
+                    )
+                    return "nfl"
+        # Fall through to plain TTS if NFL mixing failed
+        audio_type = "tts"
+
+    if audio_type == "tts" and TTS_FALLBACK_ENABLED:
+        # Try cached TTS first, fall back to real-time generation
+        cached = get_cached_tts(member.id)
+        if cached:
+            audio_path, tts_text = cached
+            logger.info("Using cached TTS: %s", tts_text)
+            queue_audio(guild_id, members, voice_channel, audio_path, cleanup=False)
+            return "tts"
         name = get_spoken_name(member.id, member.display_name)
         tts_text = get_random_greeting(name)
-        audio_path = generate_tts_audio(tts_text)
+        audio_path = await generate_tts_audio(tts_text)
         if audio_path:
             queue_audio(guild_id, members, voice_channel, audio_path, cleanup=True)
             return "tts"
         return "tts_failed"
+
     return "none"
 
 
-def play_tts_text(voice_channel: discord.VoiceChannel, text: str) -> bool:
+async def play_tts_text(voice_channel: discord.VoiceChannel, text: str) -> bool:
     """Generate and queue TTS for arbitrary text. Returns True on success."""
-    audio_path = generate_tts_audio(text)
+    audio_path = await generate_tts_audio(text)
     if not audio_path:
         return False
     queue_audio(voice_channel.guild.id, [], voice_channel, audio_path, cleanup=True)
@@ -701,27 +1036,48 @@ async def flush_batch(guild_id: int, channel_id: int) -> None:
 
     members = [m for m, _ in valid]
 
-    # Multiple users → always batched TTS announcement
+    # Multiple users → batched TTS (plain or NFL intro)
     if len(members) > 1:
         if TTS_FALLBACK_ENABLED:
             names = [get_spoken_name(m.id, m.display_name) for m in members]
             tts_text = get_batch_greeting(names)
-            audio_path = generate_tts_audio(tts_text)
-            if audio_path:
-                queue_audio(guild_id, members, voice_channel, audio_path, cleanup=True)
-                logger.debug("Queued batched TTS for %d users: %s", len(members), tts_text)
-            else:
+            # Weighted selection for batch: nfl or tts (no custom for groups)
+            batch_type = select_audio_type(has_custom=False)
+            audio_path = await generate_tts_audio(tts_text)
+            if not audio_path:
                 user_names = ", ".join(m.name for m in members)
                 logger.warning("TTS generation failed for batch: %s", user_names)
+                return
+
+            mixed = None
+            if batch_type == "nfl":
+                nfl = get_random_nfl_theme()
+                if nfl:
+                    nfl_path, trim = nfl
+                    nfl_measurements = await analyze_loudness(nfl_path)
+                    mixed = await mix_tts_with_nfl(audio_path, nfl_path, trim, nfl_measurements)
+
+            if mixed:
+                _cleanup_temp_audio(audio_path)
+                queue_audio(
+                    guild_id, members, voice_channel, mixed,
+                    cleanup=True, skip_loudnorm=True,
+                )
+                logger.debug("Queued NFL batch for %d users: %s", len(members), tts_text)
+            else:
+                queue_audio(guild_id, members, voice_channel, audio_path, cleanup=True)
+                logger.debug("Queued batched TTS for %d users: %s", len(members), tts_text)
         else:
             logger.debug("Batch of %d users but TTS disabled, skipping", len(members))
         return
 
-    # Single user → chance-based custom audio or TTS
+    # Single user → weighted selection: custom, nfl, or tts
     member = members[0]
     result = await play_walkon_for_user(member, voice_channel)
     if result == "audio":
         logger.debug("Queued custom audio for %s", member.name)
+    elif result == "nfl":
+        logger.debug("Queued NFL intro for %s", member.name)
     elif result == "tts":
         logger.debug("Queued TTS for %s", member.name)
     elif result == "tts_failed":
@@ -783,12 +1139,14 @@ async def handle_test_audio(request: web.Request) -> web.Response:
         channel: Voice channel ID (required)
         text: TTS text to speak (default: "Test audio")
         user: User ID to play their walk-on audio instead of TTS
+        nfl: If "1", force NFL intro type for user playback
     """
     try:
         channel_id = int(request.query.get("channel", "0"))
         user_id_str = request.query.get("user", "")
         user_id = int(user_id_str) if user_id_str else None
         text = request.query.get("text", "Test audio")
+        force_nfl = request.query.get("nfl", "") == "1"
     except ValueError:
         return web.json_response({"error": "Invalid channel or user ID"}, status=400)
 
@@ -810,8 +1168,11 @@ async def handle_test_audio(request: web.Request) -> web.Response:
             return web.json_response(
                 {"error": f"User {user_id} not found in guild"}, status=404
             )
-        result = await play_walkon_for_user(member, channel, validate_presence=False)
-        if result in ("audio", "tts"):
+        force_type = "nfl" if force_nfl else ""
+        result = await play_walkon_for_user(
+            member, channel, validate_presence=False, force_type=force_type,
+        )
+        if result in ("audio", "tts", "nfl"):
             pass  # Queued successfully
         elif result == "tts_failed":
             return web.json_response({"error": "Failed to generate TTS audio"}, status=500)
@@ -822,7 +1183,7 @@ async def handle_test_audio(request: web.Request) -> web.Response:
         logger.info("Test audio queued: channel=%s user=%s result=%s", channel_id, user_id, result)
         return web.json_response({"status": "queued", "channel": channel_id, "user": user_id})
     else:
-        if not play_tts_text(channel, text):
+        if not await play_tts_text(channel, text):
             return web.json_response({"error": "Failed to generate TTS audio"}, status=500)
         logger.info("Test audio queued: channel=%s text=%s", channel_id, text)
         return web.json_response({"status": "queued", "channel": channel_id, "text": text})
@@ -848,14 +1209,24 @@ async def on_ready() -> None:
     logger.info("Announcement channel ID: %s", ANNOUNCEMENT_CHANNEL_ID)
     logger.info("Audio mapping path: %s", AUDIO_MAPPING_PATH)
     logger.info("TTS fallback: %s", "enabled" if TTS_FALLBACK_ENABLED else "disabled")
-    logger.info("Audio play chance: %.0f%%", AUDIO_PLAY_CHANCE * 100)
+    logger.info(
+        "Audio weights: custom=%.0f%% nfl=%.0f%% tts=%.0f%%",
+        AUDIO_WEIGHT_CUSTOM * 100, AUDIO_WEIGHT_NFL * 100, AUDIO_WEIGHT_TTS * 100,
+    )
     logger.info("Batch window: %.1fs", BATCH_WINDOW_SECONDS)
+    if QWEN_TTS_URL:
+        logger.info(
+            "TTS cache config: %s (model: %s, voice: %s)",
+            QWEN_TTS_URL, QWEN_TTS_MODEL, QWEN_TTS_VOICE,
+        )
     if TTS_API_URL:
-        logger.info("TTS API: %s (model: %s, voice: %s)", TTS_API_URL, TTS_API_MODEL, TTS_API_VOICE)
-    else:
+        logger.info(
+            "TTS runtime: %s (model: %s, voice: %s)", TTS_API_URL, TTS_API_MODEL, TTS_API_VOICE,
+        )
+    if not TTS_API_URL:
         logger.info("TTS API: disabled (using espeak fallback)")
     if TTS_FALLBACK_ENABLED and not TTS_API_URL and not shutil.which("espeak"):
-        logger.warning("TTS enabled but neither TTS API nor espeak available")
+        logger.warning("TTS enabled but no runtime TTS backends available")
 
     # Initialize queue consumers for all guilds
     for guild in bot.guilds:
@@ -864,6 +1235,9 @@ async def on_ready() -> None:
 
     # Pre-analyze audio files for two-pass loudnorm
     await _warmup_loudnorm_cache()
+
+    # Check TTS pre-generation cache
+    _check_tts_cache_staleness()
 
     # Start HTTP server for test endpoints
     await start_http_server()
@@ -1121,20 +1495,20 @@ async def myaudio_command(ctx: commands.Context) -> None:
         missing = [f for f in audio_files if f not in valid]
 
         if valid:
-            chance_pct = int(AUDIO_PLAY_CHANCE * 100)
-            # Build fallback description based on TTS availability
-            if TTS_FALLBACK_ENABLED:
-                fallback_note = f"_Plays {chance_pct}% of the time (TTS fallback otherwise)_"
-            else:
-                fallback_note = f"_Plays {chance_pct}% of the time_"
+            custom_pct = int(AUDIO_WEIGHT_CUSTOM * 100)
+            nfl_pct = int(AUDIO_WEIGHT_NFL * 100)
+            tts_pct = int(AUDIO_WEIGHT_TTS * 100)
+            weight_note = (
+                f"_Weights: {custom_pct}% custom, {nfl_pct}% NFL intro, {tts_pct}% TTS_"
+            )
 
             if len(valid) == 1:
-                await ctx.send(f"✓ Your walk-on audio: `{valid[0]}`\n{fallback_note}")
+                await ctx.send(f"✓ Your walk-on audio: `{valid[0]}`\n{weight_note}")
             else:
                 files_list = ", ".join(f"`{f}`" for f in valid)
                 await ctx.send(
                     f"✓ Your walk-on audio ({len(valid)} files): {files_list}\n"
-                    f"_Random selection, plays {chance_pct}% of the time_"
+                    f"_Random selection from list_\n{weight_note}"
                 )
         if missing:
             missing_list = ", ".join(f"`{f}`" for f in missing)
@@ -1159,10 +1533,11 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
     """Test audio playback in your current voice channel.
 
     Usage:
-        !testaudio              - Play your walk-on audio (chance-based: may play music or TTS)
-        !testaudio @user        - Play a user's walk-on audio (chance-based)
-        !testaudio music [@user] - Always play the audio file, skip chance roll
-        !testaudio tts [@user]  - Always play TTS greeting, skip chance roll
+        !testaudio              - Play your walk-on audio (weighted random: music/nfl/tts)
+        !testaudio @user        - Play a user's walk-on audio (weighted random)
+        !testaudio music [@user] - Force play the custom audio file
+        !testaudio nfl [@user]  - Force play NFL intro (TTS + NFL background)
+        !testaudio tts [@user]  - Force play TTS greeting only
         !testaudio file <name>  - Play a specific audio file by filename
         !testaudio list         - List all audio files
         !testaudio list [@user] - List a user's configured audio files
@@ -1183,10 +1558,10 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
         await ctx.send("❌ Must be in a regular voice channel (not a stage).")
         return
 
-    # Parse subcommand: "music", "tts", "file", or "list" prefix
-    mode: str = ""  # "", "music", "tts", "file", or "list"
+    # Parse subcommand: "music", "nfl", "tts", "file", or "list" prefix
+    mode: str = ""  # "", "music", "nfl", "tts", "file", or "list"
     stripped = arg.strip()
-    for prefix in ("music", "tts", "file", "list"):
+    for prefix in ("music", "nfl", "tts", "file", "list"):
         if stripped.lower() == prefix or stripped.lower().startswith(prefix + " "):
             mode = prefix
             arg = stripped[len(prefix):].strip()
@@ -1265,9 +1640,9 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
         )
         await ctx.send(f"✓ Playing `{arg}`")
     elif mode == "music":
-        # Force play audio file, skip chance roll
+        # Force play custom audio file
         assert target_user is not None
-        audio_path = get_user_audio(target_user.id, skip_chance=True)
+        audio_path = get_user_audio(target_user.id)
         if audio_path:
             measurements = await analyze_loudness(audio_path)
             queue_audio(
@@ -1281,12 +1656,26 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
             await ctx.send(f"✓ Playing audio file for {target_user.display_name}")
         else:
             await ctx.send(f"❌ No walk-on audio configured for {target_user.display_name}")
+    elif mode == "nfl":
+        # Force NFL intro (TTS + NFL background)
+        assert target_user is not None
+        result = await play_walkon_for_user(
+            target_user, voice_channel, validate_presence=False, force_type="nfl",
+        )
+        if result == "nfl":
+            await ctx.send(f"✓ Playing NFL intro for {target_user.display_name}")
+        elif result == "tts":
+            await ctx.send(f"✓ NFL mixing failed, played TTS for {target_user.display_name}")
+        elif result == "tts_failed":
+            await ctx.send("❌ Failed to generate TTS audio")
+        else:
+            await ctx.send("❌ NFL intro requires TTS to be enabled")
     elif mode == "tts":
         # Force TTS greeting, skip audio file entirely
         assert target_user is not None
         name = get_spoken_name(target_user.id, target_user.display_name)
         tts_text = get_random_greeting(name)
-        audio_path = generate_tts_audio(tts_text)
+        audio_path = await generate_tts_audio(tts_text)
         if audio_path:
             queue_audio(
                 guild_id=ctx.guild.id,  # type: ignore[union-attr]
@@ -1299,10 +1688,12 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
         else:
             await ctx.send("❌ Failed to generate TTS audio")
     elif target_user:
-        # Default behavior: chance-based (may play music or fall through to TTS)
+        # Default behavior: weighted random (custom music, nfl intro, or tts)
         result = await play_walkon_for_user(target_user, voice_channel, validate_presence=False)
         if result == "audio":
             await ctx.send(f"✓ Playing walk-on audio for {target_user.display_name}")
+        elif result == "nfl":
+            await ctx.send(f"✓ Playing NFL intro for {target_user.display_name}")
         elif result == "tts":
             await ctx.send(f"✓ Playing TTS walk-on for {target_user.display_name}")
         elif result == "tts_failed":
@@ -1311,7 +1702,7 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
             await ctx.send(f"❌ No walk-on audio configured for {target_user.display_name}")
     else:
         # Play TTS with custom text
-        if play_tts_text(voice_channel, arg):
+        if await play_tts_text(voice_channel, arg):
             await ctx.send(f"✓ Playing TTS: {arg}")
         else:
             await ctx.send("❌ Failed to generate TTS audio")

@@ -12,22 +12,34 @@ TEST_AUDIO_URL = "http://127.0.0.1:8765/test-audio"
 
 def main() -> int:
     if len(sys.argv) < 2:
-        print("Usage: test_audio.py CHANNEL_ID [TEXT | --user USER_ID]")
+        print("Usage: test_audio.py CHANNEL_ID [TEXT | --user USER_ID] [--nfl]")
         print()
         print("Examples:")
-        print("  test_audio.py 123456789 'Hello world'     # Play TTS")
-        print("  test_audio.py 123456789 --user 987654321  # Play user's walk-on audio")
-        print("  test_audio.py 123456789                   # Play default TTS")
+        print("  test_audio.py 123456789 'Hello world'       # Play TTS")
+        print("  test_audio.py 123456789 --user 987654321    # Play user's walk-on audio")
+        print("  test_audio.py 123456789 --user 987654321 --nfl  # Force NFL intro")
+        print("  test_audio.py 123456789                     # Play default TTS")
         return 1
 
     channel_id = sys.argv[1]
     params: dict[str, str] = {"channel": channel_id}
 
+    args = sys.argv[2:]
+    nfl = "--nfl" in args
+    if nfl:
+        args.remove("--nfl")
+
     # Check for --user flag
-    if len(sys.argv) >= 4 and sys.argv[2] == "--user":
-        params["user"] = sys.argv[3]
-    elif len(sys.argv) >= 3:
-        params["text"] = sys.argv[2]
+    if len(args) >= 2 and args[0] == "--user":
+        params["user"] = args[1]
+    elif args:
+        params["text"] = args[0]
+
+    if nfl:
+        if "user" not in params:
+            print("✗ Error: --nfl requires --user")
+            return 1
+        params["nfl"] = "1"
 
     url = f"{TEST_AUDIO_URL}?{urllib.parse.urlencode(params)}"
 

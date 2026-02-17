@@ -30,12 +30,15 @@ docker compose down                  # Stop
 Single-file bot (`hypebot3000.py`) + CLI test tool (`test_audio.py`). Core flows:
 
 1. **Voice Join Detection** (`on_voice_state_update` → `handle_voice_join`): Monitors voice state changes, sends embed to announcement channel, adds member to batch
-2. **Batching** (`_batch_timer` → `flush_batch`): Waits `BATCH_WINDOW_SECONDS` to collect simultaneous joins. Multiple users → batched TTS. Single user → `play_walkon_for_user`
-3. **Walk-on Resolution** (`play_walkon_for_user`): Shared function used by both `flush_batch` and `!testaudio`. Calls `get_user_audio` (chance-based custom audio) → TTS fallback (`generate_tts_audio`) → queues result
-4. **Audio Resolution** (`get_user_audio`): user mapping (random selection from list, chance-based skip) → default audio
-5. **Audio Playback** (`queue_audio` → `audio_queue_consumer` → `play_queued_audio`): Per-guild async queue, joins voice channel, plays via FFmpeg, auto-disconnects after idle
-6. **Pronunciation Mapping** (`get_spoken_name`): Maps unpronounceable Discord usernames to speakable text for TTS
-7. **HTTP Test Endpoint** (`handle_test_audio` on port 8765): Localhost-only endpoint for `test_audio.py` CLI
+2. **Batching** (`_batch_timer` → `flush_batch`): Waits `BATCH_WINDOW_SECONDS` to collect simultaneous joins. Multiple users → batched TTS or NFL intro. Single user → `play_walkon_for_user`
+3. **Audio Type Selection** (`select_audio_type`): Weighted random pick between "custom", "nfl", and "tts" (env: `AUDIO_WEIGHT_CUSTOM/NFL/TTS`). Users without custom audio get proportional nfl/tts split
+4. **Walk-on Resolution** (`play_walkon_for_user`): Shared function used by both `flush_batch` and `!testaudio`. Three-way flow: custom audio → NFL intro → plain TTS
+5. **NFL Intro Mixing** (`mix_tts_with_nfl`): Pre-mixes TTS greeting + NFL background music via FFmpeg amix into a temp WAV. End-aligned: TTS padded with 2s silence, delayed so it finishes when NFL clip ends. NFL themes configured in `audio/nfl_themes.json` with per-file trim points
+5a. **TTS Generation** (`generate_tts_audio`): Cascade of OpenAI-compatible APIs — Qwen3-TTS (sports-caster voice) → Kokoro → espeak. Shared `_generate_openai_tts()` handles both API backends
+6. **Audio Resolution** (`get_user_audio`): user mapping (random selection from list) → default audio
+7. **Audio Playback** (`queue_audio` → `audio_queue_consumer` → `play_queued_audio`): Per-guild async queue, joins voice channel, plays via FFmpeg, auto-disconnects after idle
+8. **Pronunciation Mapping** (`get_spoken_name`): Maps unpronounceable Discord usernames to speakable text for TTS
+9. **HTTP Test Endpoint** (`handle_test_audio` on port 8765): Localhost-only endpoint for `test_audio.py` CLI
 
 Key state: `announced_users: dict[int, set[int]]` tracks announced users per guild to prevent spam (cleared on leave).
 
@@ -43,11 +46,31 @@ Key state: `announced_users: dict[int, set[int]]` tracks announced users per gui
 
 All via environment variables (see `.env.example`):
 - `DISCORD_TOKEN`, `ANNOUNCEMENT_CHANNEL_ID` (required)
-- `AUDIO_PLAY_CHANCE` for chance-based skip to TTS (default 0.33 = 33%)
+- `AUDIO_WEIGHT_CUSTOM`, `AUDIO_WEIGHT_NFL`, `AUDIO_WEIGHT_TTS` for weighted random audio type selection (defaults: 0.50, 0.30, 0.20)
 - `BATCH_WINDOW_SECONDS` (default 0.75) — how long to wait for simultaneous joins before announcing (0.1-10.0)
-- `TTS_API_URL`, `TTS_API_VOICE`, `TTS_API_MODEL` for OpenAI-compatible TTS (Kokoro, Qwen3-TTS, etc.; falls back to espeak)
-- Audio mappings in `audio/audio_mapping.json` (user ID → filename or list of filenames)
+- `QWEN_TTS_URL`, `QWEN_TTS_VOICE`, `QWEN_TTS_MODEL` for primary TTS (Qwen3-TTS with sports-caster voice)
+- `TTS_API_URL`, `TTS_API_VOICE`, `TTS_API_MODEL` for fallback TTS (Kokoro)
+- TTS cascade: Qwen3-TTS → Kokoro → espeak
+- Audio mappings in `audio/audio_mapping.json` (user ID → filename or list of filenames in `audio/walkon/`)
+- NFL theme config in `audio/nfl_themes.json` (file paths in `audio/nfl/` with trim points)
 - Pronunciation mappings in `audio/pronunciations.json` (user ID → `{displayName, pronunciation}`)
+
+## TTS Pre-Generation Cache
+
+Qwen3-TTS (~30s/clip on CPU) is pre-generated offline. All user x template combos stored as MP3 in `audio/tts_cache/{user_id}/{index:02d}.mp3`.
+
+**Generator:** `generate_tts_cache.py` — standalone sync script, imports templates/pronunciations from `hypebot3000.py`
+```bash
+uv run python generate_tts_cache.py --dry-run                    # Preview what would be generated
+uv run python generate_tts_cache.py                              # Generate with Qwen3-TTS (default)
+uv run python generate_tts_cache.py --url http://localhost:8880 --model kokoro --voice af_bella  # Fast test with Kokoro
+```
+
+**Bot behavior:** `get_cached_tts(user_id)` picks a random cached MP3. Used in both NFL and plain TTS branches of `play_walkon_for_user()`. Cache miss (new user, no cache dir) falls through to real-time Kokoro (~0.7s).
+
+**Staleness detection:** On startup, `_check_tts_cache_staleness()` compares SHA256 of `GREETING_TEMPLATES` + `pronunciations.json` against `audio/tts_cache/.cache_meta.json`. Logs warning if stale, info if valid. Stale cache still works — just may not match current templates.
+
+**Multi-user batches:** Not cached (combinatorial). Always generated real-time.
 
 ## Dependencies
 

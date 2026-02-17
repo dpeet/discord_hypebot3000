@@ -195,6 +195,7 @@ name = "discord-hypebot3000"
 version = "1.0.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "aiohttp" },
     { name = "discord-py", extra = ["voice"] },
     { name = "requests" },
 ]
@@ -208,6 +209,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "aiohttp", specifier = ">=3.9.0" },
     { name = "discord-py", extras = ["voice"], specifier = ">=2.3.0" },
     { name = "requests", specifier = ">=2.31.0" },
 ]
