@@ -1,0 +1,7 @@
+.venv/
+.git/
+.env
+audio/
+docs/
+__pycache__/
+*.pyc

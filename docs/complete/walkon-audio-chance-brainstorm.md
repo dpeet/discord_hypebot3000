@@ -1,8 +1,8 @@
 # Walk-On Audio Chance System
 
-**Status:** Brainstorming — not yet decided on approach
+**Status:** Complete (superseded — simpler approach taken)
 
-**Current state in code:** Still using the original flat `AUDIO_PLAY_CHANCE` (default 0.75). No stateful system has been implemented yet. The three options below are candidates to replace it.
+**What happened:** `AUDIO_PLAY_CHANCE` was replaced with a stateless three-way weighted random system (`AUDIO_WEIGHT_CUSTOM/NFL/TTS`) as part of the NFL intro feature (see `nfl-intro-walkon.md`). Every join now produces custom music, an NFL intro, or TTS — there's no silent skip, which reduces the drought problem this doc was trying to solve. The stateful options below (diminishing odds, draining jar, song budget) were never implemented but could be layered on top if the current stateless weights don't feel right in practice.
 
 ---
 
