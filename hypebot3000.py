@@ -112,6 +112,7 @@ _voice_connect_tasks: dict[int, asyncio.Task] = {}
 # Two-pass loudnorm cache: audio_path -> {input_i, input_tp, input_lra, input_thresh}
 _loudnorm_cache: dict[str, dict[str, str]] = {}
 LOUDNORM_ANALYSIS_TIMEOUT = 0.5
+_LOUDNORM_TARGET = "I=-26:TP=-1.5:LRA=11"
 
 # Batching configuration
 BATCH_WINDOW_SECONDS = _get_float_env("BATCH_WINDOW_SECONDS", 0.75, min_val=0.1, max_val=10.0)
@@ -264,6 +265,19 @@ def _validate_loudnorm_values(measurements: dict[str, str]) -> bool:
         return False
 
 
+def _loudnorm_filter(measurements: dict[str, str] | None = None) -> str:
+    """Build loudnorm filter string — two-pass if measurements provided, single-pass otherwise."""
+    if measurements and _validate_loudnorm_values(measurements):
+        m = measurements
+        return (
+            f"loudnorm={_LOUDNORM_TARGET}"
+            f":measured_I={m['input_i']}:measured_TP={m['input_tp']}"
+            f":measured_LRA={m['input_lra']}:measured_thresh={m['input_thresh']}"
+            f":linear=true"
+        )
+    return f"loudnorm={_LOUDNORM_TARGET}"
+
+
 def get_ffmpeg_options(
     loudnorm_measurements: dict[str, str] | None = None,
     skip_loudnorm: bool = False,
@@ -278,18 +292,7 @@ def get_ffmpeg_options(
     if AUDIO_PADDING_START_MS > 0:
         filters.append(f"adelay=delays={AUDIO_PADDING_START_MS}:all=1")
     if not skip_loudnorm:
-        if loudnorm_measurements and _validate_loudnorm_values(loudnorm_measurements):
-            # Two-pass: apply exact correction from pass-1 measurements
-            m = loudnorm_measurements
-            filters.append(
-                f"loudnorm=I=-30:TP=-1.5:LRA=11"
-                f":measured_I={m['input_i']}:measured_TP={m['input_tp']}"
-                f":measured_LRA={m['input_lra']}:measured_thresh={m['input_thresh']}"
-                f":linear=true"
-            )
-        else:
-            # Single-pass: estimate on-the-fly (used for TTS and cache misses)
-            filters.append("loudnorm=I=-30:TP=-1.5:LRA=11")
+        filters.append(_loudnorm_filter(loudnorm_measurements))
     # Hard limiter safety net for edge cases (very short clips, extreme transients)
     filters.append("alimiter=limit=0.9")
     if AUDIO_PADDING_END_MS > 0:
@@ -303,7 +306,7 @@ async def _run_loudnorm_analysis(audio_path: str) -> dict[str, str] | None:
     try:
         proc = await asyncio.create_subprocess_exec(
             "ffmpeg", "-hide_banner", "-i", audio_path,
-            "-af", "loudnorm=I=-30:TP=-1.5:LRA=11:print_format=json",
+            "-af", f"loudnorm={_LOUDNORM_TARGET}:print_format=json",
             "-f", "null", "-",
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
@@ -377,6 +380,11 @@ async def _warmup_loudnorm_cache() -> None:
         p = Path(theme["file"]).resolve()  # noqa: ASYNC240
         if p.exists():
             paths.add(str(p))
+
+    # TTS cache files (static pre-generated MP3s)
+    if TTS_CACHE_DIR.is_dir():
+        for mp3 in TTS_CACHE_DIR.rglob("*.mp3"):
+            paths.add(str(mp3.resolve()))
 
     if not paths:
         return
@@ -510,6 +518,7 @@ async def mix_tts_with_nfl(
     nfl_path: str,
     trim: list[float],
     nfl_loudnorm: dict[str, str] | None = None,
+    tts_loudnorm: dict[str, str] | None = None,
 ) -> str | None:
     """Pre-mix TTS greeting with NFL background audio using FFmpeg amix.
 
@@ -538,24 +547,21 @@ async def mix_tts_with_nfl(
         "asetpts=PTS-STARTPTS",
         "afade=t=in:d=0.5",
         f"afade=t=out:st={fade_out_start}:d=2",
+        _loudnorm_filter(nfl_loudnorm),
+        "volume=1.0",
     ]
-    if nfl_loudnorm and _validate_loudnorm_values(nfl_loudnorm):
-        m = nfl_loudnorm
-        nfl_filters.append(
-            f"loudnorm=I=-30:TP=-1.5:LRA=11"
-            f":measured_I={m['input_i']}:measured_TP={m['input_tp']}"
-            f":measured_LRA={m['input_lra']}:measured_thresh={m['input_thresh']}"
-            f":linear=true"
-        )
-    else:
-        nfl_filters.append("loudnorm=I=-30:TP=-1.5:LRA=11")
-    nfl_filters.append("volume=1.0")
+
+    # Build TTS filter chain (loudnorm + padding + delay)
+    tts_filters = [
+        _loudnorm_filter(tts_loudnorm),
+        "apad=pad_dur=2",
+        f"adelay={delay_ms}|{delay_ms}",
+    ]
 
     filter_complex = (
         f"[1:a]{','.join(nfl_filters)}[bg];"
-        f"[0:a]apad=pad_dur=2[tts_pad];"
-        f"[tts_pad]adelay={delay_ms}|{delay_ms}[tts];"
-        f"[tts][bg]amix=inputs=2:duration=longest:dropout_transition=2[out]"
+        f"[0:a]{','.join(tts_filters)}[tts];"
+        f"[tts][bg]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0[out]"
     )
 
     cmd = [
@@ -962,13 +968,16 @@ async def play_walkon_for_user(
                 cleanup_tts = True
             if tts_path:
                 nfl_measurements = await analyze_loudness(nfl_path)
-                mixed = await mix_tts_with_nfl(tts_path, nfl_path, trim, nfl_measurements)
+                tts_measurements = await analyze_loudness(tts_path)
+                mixed = await mix_tts_with_nfl(
+                    tts_path, nfl_path, trim, nfl_measurements, tts_measurements,
+                )
                 if cleanup_tts:
                     _cleanup_temp_audio(tts_path)
                 if mixed:
                     queue_audio(
                         guild_id, members, voice_channel, mixed,
-                        cleanup=True, skip_loudnorm=True,
+                        cleanup=True,
                     )
                     return "nfl"
         # Fall through to plain TTS if NFL mixing failed
@@ -980,7 +989,11 @@ async def play_walkon_for_user(
         if cached:
             audio_path, tts_text = cached
             logger.info("Using cached TTS: %s", tts_text)
-            queue_audio(guild_id, members, voice_channel, audio_path, cleanup=False)
+            measurements = await analyze_loudness(audio_path)
+            queue_audio(
+                guild_id, members, voice_channel, audio_path,
+                cleanup=False, loudnorm_measurements=measurements,
+            )
             return "tts"
         name = get_spoken_name(member.id, member.display_name)
         tts_text = get_random_greeting(name)
@@ -1055,13 +1068,16 @@ async def flush_batch(guild_id: int, channel_id: int) -> None:
                 if nfl:
                     nfl_path, trim = nfl
                     nfl_measurements = await analyze_loudness(nfl_path)
-                    mixed = await mix_tts_with_nfl(audio_path, nfl_path, trim, nfl_measurements)
+                    tts_measurements = await analyze_loudness(audio_path)
+                    mixed = await mix_tts_with_nfl(
+                        audio_path, nfl_path, trim, nfl_measurements, tts_measurements,
+                    )
 
             if mixed:
                 _cleanup_temp_audio(audio_path)
                 queue_audio(
                     guild_id, members, voice_channel, mixed,
-                    cleanup=True, skip_loudnorm=True,
+                    cleanup=True,
                 )
                 logger.debug("Queued NFL batch for %d users: %s", len(members), tts_text)
             else:

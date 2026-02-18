@@ -8,8 +8,13 @@ A Discord bot that announces when users join voice channels with customizable wa
 
 - Announces voice channel joins with embedded messages
 - Per-user custom walk-on audio via JSON mapping
-- TTS fallback with random greetings (Kokoro API → espeak)
+- NFL intro mixing: TTS greeting over NFL production background music via FFmpeg
+- TTS cascade: Qwen3-TTS (sports-caster voice) → Kokoro → espeak
+- Pre-generated TTS cache for instant playback (Qwen3-TTS is slow on CPU)
+- Weighted random audio type selection (custom/NFL/TTS)
 - Pronunciation mapping for unpronounceable usernames
+- Two-pass loudnorm volume normalization across all audio paths
+- Batching: simultaneous joins get a combined announcement
 - Auto-disconnect after audio playback
 - Docker support with Watchtower protection
 
@@ -63,25 +68,34 @@ TTS_FALLBACK_ENABLED=true
 ### 4. Set Up Audio (Optional)
 
 ```bash
-mkdir -p audio
+mkdir -p audio/walkon audio/nfl
 cp audio_mapping.json.example audio/audio_mapping.json
 ```
 
 Edit `audio/audio_mapping.json`:
 ```json
 {
-  "123456789012345678": ["entrance1.mp3", "entrance2.mp3", "entrance3.mp3"],
-  "987654321098765432": ["dramatic.mp3"]
+  "123456789012345678": ["walkon/entrance1.mp3", "walkon/entrance2.mp3"],
+  "987654321098765432": ["walkon/dramatic.mp3"]
 }
 ```
 
 - Values can be a single filename or list for random selection
-- Audio plays with `AUDIO_PLAY_CHANCE` probability (default 33%)
-- When skipped, TTS fallback is used instead for variety
+- Audio type is chosen by weighted random: custom (50%), NFL intro (30%), plain TTS (20%)
+- Users without custom audio get proportional NFL/TTS split
 
 Get user IDs: Right-click user in Discord → **Copy User ID**
 
-Place audio files in the `audio/` directory.
+Place walk-on audio files in `audio/walkon/` and NFL themes in `audio/nfl/`.
+
+NFL themes are configured in `audio/nfl_themes.json`:
+```json
+{
+  "files": [
+    {"file": "nfl/ESPN Monday Night Football.mp3", "trim": [0, 12]}
+  ]
+}
+```
 
 ### 5. Set Up Pronunciations (Optional)
 
@@ -141,23 +155,30 @@ uv run python hypebot3000.py
 |---------|-------------|
 | `!status` | Bot status and latency |
 | `!config` | Current configuration |
-| `!myaudio` | Check your walk-on audio |
-| `!testaudio` | Play your walk-on audio (chance-based: may play music or TTS) |
-| `!testaudio @user` | Play a user's walk-on audio (chance-based) |
-| `!testaudio music [@user]` | Always play the audio file, skip chance roll |
-| `!testaudio tts [@user]` | Always play TTS greeting, skip audio file |
+| `!myaudio` | Check your walk-on audio and weighted percentages |
+| `!testaudio [@user]` | Play walk-on audio (weighted random: custom/NFL/TTS) |
+| `!testaudio music [@user]` | Force play custom audio file |
+| `!testaudio nfl [@user]` | Force play NFL intro (TTS + NFL background) |
+| `!testaudio tts [@user]` | Force play plain TTS greeting |
+| `!testaudio file <name>` | Play a specific audio file by name |
+| `!testaudio list` | List all users and their audio files |
 | `!testaudio Hello world` | Play TTS with custom text |
 | `!test` | Send a test announcement |
 | `!help` | List all commands |
 
-## Audio Priority
+## Audio Selection
 
-1. User's mapped audio from `audio_mapping.json`
-2. `DEFAULT_WALKON_AUDIO` (if set in .env)
-3. TTS with random greeting (if enabled):
-   - Uses pronunciation from `pronunciations.json` if available
-   - Falls back to display name
-4. Silent (no audio)
+Audio type is chosen by weighted random (`AUDIO_WEIGHT_*` env vars):
+
+1. **Custom** (50%): User's mapped audio from `audio/walkon/`
+2. **NFL** (30%): TTS greeting mixed over NFL production background music
+3. **TTS** (20%): Plain TTS greeting
+
+Fallback chain within each type: custom audio → NFL intro → plain TTS → silent.
+
+TTS cascade: Qwen3-TTS (sports-caster voice) → Kokoro → espeak.
+
+Pre-generated TTS cache (`audio/tts_cache/`) provides instant playback for known users. Cache misses fall through to real-time Kokoro (~0.7s).
 
 ## Configuration Reference
 
@@ -169,11 +190,16 @@ uv run python hypebot3000.py
 | `DEFAULT_WALKON_AUDIO` | No | - | Default audio for unmapped users |
 | `TTS_FALLBACK_ENABLED` | No | `true` | Enable TTS fallback |
 | `TEXT_ANNOUNCEMENTS_ENABLED` | No | `true` | Enable text embed announcements |
-| `AUDIO_PLAY_CHANCE` | No | `0.33` | Chance custom audio plays (0.0-1.0) |
-| `BATCH_WINDOW_SECONDS` | No | `0.75` | Wait for simultaneous joins before announcing (0.1-10.0) |
-| `TTS_API_URL` | No | - | OpenAI-compatible TTS API URL (falls back to espeak) |
-| `TTS_API_MODEL` | No | `kokoro` | TTS API model name |
-| `TTS_API_VOICE` | No | `af_bella` | TTS API voice to use |
+| `AUDIO_WEIGHT_CUSTOM` | No | `0.50` | Weight for custom walk-on music |
+| `AUDIO_WEIGHT_NFL` | No | `0.30` | Weight for NFL intro (TTS + background) |
+| `AUDIO_WEIGHT_TTS` | No | `0.20` | Weight for plain TTS greeting |
+| `BATCH_WINDOW_SECONDS` | No | `0.75` | Wait for simultaneous joins (0.1-10.0s) |
+| `QWEN_TTS_URL` | No | - | Qwen3-TTS API URL (primary TTS) |
+| `QWEN_TTS_MODEL` | No | `qwen3-tts` | Qwen3-TTS model name |
+| `QWEN_TTS_VOICE` | No | `sports-caster` | Qwen3-TTS voice |
+| `TTS_API_URL` | No | - | Kokoro TTS API URL (fallback TTS) |
+| `TTS_API_MODEL` | No | `kokoro` | Kokoro model name |
+| `TTS_API_VOICE` | No | `af_bella` | Kokoro voice |
 | `AUDIO_PADDING_START_MS` | No | `300` | Silence before audio playback (ms) |
 | `AUDIO_PADDING_END_MS` | No | `300` | Silence after audio playback (ms) |
 
