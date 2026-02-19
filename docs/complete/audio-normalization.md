@@ -35,11 +35,11 @@ The bot needs to play everything at roughly the same perceived loudness without 
 Add `loudnorm` (and optionally `alimiter`) to the filter chain in `get_ffmpeg_options()`:
 
 ```
-loudnorm=I=-30:TP=-1.5:LRA=11,alimiter=limit=0.9
+loudnorm=I=-26:TP=-1.5:LRA=11,alimiter=limit=0.9
 ```
 
 Parameters:
-- `I=-30` — target integrated loudness in LUFS (see open questions below)
+- `I=-26` — target integrated loudness in LUFS (see open questions below)
 - `TP=-1.5` — true peak limit in dBTP (prevents digital clipping)
 - `LRA=11` — loudness range target (how much dynamic range to allow)
 - `alimiter=limit=0.9` — hard limiter safety net (caps output at 90% to prevent any clipping)
@@ -59,7 +59,7 @@ The limiter is belt-and-suspenders — `loudnorm` already handles true peak limi
 
 ## Open Questions
 
-- [x] **Target LUFS**: Tested -16, -20, -23, settled on **-30** — sits well below speaking volume in Discord voice
+- [x] **Target LUFS**: Tested -16, -20, -23, settled on **-26** — sits well below speaking volume in Discord voice
 - [ ] **Same target for TTS and custom audio?** TTS is speech; walk-ons are hype music. Should TTS sit slightly quieter so it doesn't feel as "loud" as the music? Or just normalize everything the same and let the content speak for itself?
 - [ ] **Per-user volume override?** Some users may *want* their clip to be distinctively loud. Could add an optional `"volume": 1.2` field in `audio_mapping.json` as a post-normalization multiplier. Only add this if someone actually asks for it.
 - [ ] **Short clip edge cases**: `loudnorm` single-pass needs a few hundred milliseconds of audio to measure loudness accurately. Very short clips (< 0.5s) might not normalize well. Are any of our walk-on clips that short? Probably not — but worth checking.

@@ -1,6 +1,6 @@
 # Loudnorm Consistency Audit
 
-**Status:** Complete
+**Status:** Complete (target tuned to -26 LUFS in production; doc was written targeting -30)
 
 ---
 
@@ -26,7 +26,7 @@ amix=inputs=2:duration=longest:dropout_transition=2:normalize=0
 
 ### 2. TTS streams (cached and realtime) only get single-pass loudnorm
 
-**Root cause:** Custom audio files get two-pass loudnorm (pre-analyzed at startup via `_warmup_loudnorm_cache()`), but TTS files — including the static pre-generated cache in `audio/tts_cache/` — never get `analyze_loudness()` called. They fall through to single-pass estimation at playback.
+**Root cause:** Custom audio files get two-pass loudnorm (pre-analyzed at startup via `_warmup_loudnorm_cache()`), but TTS files — including the static pre-generated cache in `audio/cache/tts_cache/` — never get `analyze_loudness()` called. They fall through to single-pass estimation at playback.
 
 Single-pass is decent but less accurate, especially for short clips. The cached TTS files are static on disk and could easily be pre-analyzed alongside walk-on and NFL files at startup.
 
@@ -37,7 +37,7 @@ Single-pass is decent but less accurate, especially for short clips. The cached 
 - `play_tts_text` (arbitrary) — L1001
 - `!testaudio tts` — L1680
 
-**Fix:** Add `audio/tts_cache/` to `_warmup_loudnorm_cache()` and call `analyze_loudness()` before queuing cached TTS.
+**Fix:** Add `audio/cache/tts_cache/` to `_warmup_loudnorm_cache()` and call `analyze_loudness()` before queuing cached TTS.
 
 ### 3. TTS stream inside NFL mix has no loudnorm at all
 
@@ -59,17 +59,17 @@ Single-pass is decent but less accurate, especially for short clips. The cached 
 
 | # | Path | Source line | loudnorm | two-pass? | skip_loudnorm | Effective level |
 |---|------|-----------|----------|-----------|---------------|----------------|
-| 1 | Custom audio (single) | L940 | yes | yes (cached) | no | -30 LUFS |
+| 1 | Custom audio (single) | L940 | yes | yes (cached) | no | -26 LUFS |
 | 2 | NFL mixed (single) | L969 | NFL only | yes (NFL cached) | **yes** | **~-36 LUFS** |
-| 3 | Plain TTS cached (single) | L983 | yes | **no** | no | ~-30 LUFS |
-| 4 | Plain TTS realtime (single) | L989 | yes | **no** | no | ~-30 LUFS |
+| 3 | Plain TTS cached (single) | L983 | yes | **no** | no | ~-26 LUFS |
+| 4 | Plain TTS realtime (single) | L989 | yes | **no** | no | ~-26 LUFS |
 | 5 | Batch NFL mixed | L1062 | NFL only | yes (NFL cached) | **yes** | **~-36 LUFS** |
-| 6 | Batch plain TTS | L1068 | yes | **no** | no | ~-30 LUFS |
-| 7 | `play_tts_text` | L1001 | yes | **no** | no | ~-30 LUFS |
-| 8 | `!testaudio file` | L1633 | yes | yes (cached) | no | -30 LUFS |
-| 9 | `!testaudio music` | L1648 | yes | yes (cached) | no | -30 LUFS |
+| 6 | Batch plain TTS | L1068 | yes | **no** | no | ~-26 LUFS |
+| 7 | `play_tts_text` | L1001 | yes | **no** | no | ~-26 LUFS |
+| 8 | `!testaudio file` | L1633 | yes | yes (cached) | no | -26 LUFS |
+| 9 | `!testaudio music` | L1648 | yes | yes (cached) | no | -26 LUFS |
 | 10 | `!testaudio nfl` | via L969 | NFL only | yes (NFL cached) | **yes** | **~-36 LUFS** |
-| 11 | `!testaudio tts` | L1680 | yes | **no** | no | ~-30 LUFS |
+| 11 | `!testaudio tts` | L1680 | yes | **no** | no | ~-26 LUFS |
 
 ---
 
@@ -96,19 +96,19 @@ def _loudnorm_filter(measurements: dict[str, str] | None = None) -> str:
     if measurements and _validate_loudnorm_values(measurements):
         m = measurements
         return (
-            f"loudnorm=I=-30:TP=-1.5:LRA=11"
+            f"loudnorm=I=-26:TP=-1.5:LRA=11"
             f":measured_I={m['input_i']}:measured_TP={m['input_tp']}"
             f":measured_LRA={m['input_lra']}:measured_thresh={m['input_thresh']}"
             f":linear=true"
         )
-    return "loudnorm=I=-30:TP=-1.5:LRA=11"
+    return "loudnorm=I=-26:TP=-1.5:LRA=11"
 ```
 
 Then replace the three copies of the loudnorm string construction (in `get_ffmpeg_options`, `mix_tts_with_nfl` NFL chain, and the new TTS chain) with calls to `_loudnorm_filter()`.
 
 ### Step 3: Pre-analyze TTS cache at startup
 
-Add `audio/tts_cache/**/*.mp3` to `_warmup_loudnorm_cache()`. These are static files, same as walk-on audio — no reason not to pre-analyze them.
+Add `audio/cache/tts_cache/**/*.mp3` to `_warmup_loudnorm_cache()`. These are static files, same as walk-on audio — no reason not to pre-analyze them.
 
 ### Step 4: Pass TTS loudnorm measurements through existing paths
 
@@ -118,10 +118,10 @@ For NFL mix (paths #2, #5): call `analyze_loudness()` on the TTS path (cached hi
 
 ### Step 5: Update `_run_loudnorm_analysis` target constant
 
-All three loudnorm sites currently hardcode `I=-30:TP=-1.5:LRA=11`. The new `_loudnorm_filter()` helper centralizes this, but the pass-1 analysis in `_run_loudnorm_analysis()` also hardcodes it. Extract the target as a module-level constant so all four usages share one source of truth.
+All three loudnorm sites currently hardcode `I=-26:TP=-1.5:LRA=11`. The new `_loudnorm_filter()` helper centralizes this, but the pass-1 analysis in `_run_loudnorm_analysis()` also hardcodes it. Extract the target as a module-level constant so all four usages share one source of truth.
 
 ```python
-_LOUDNORM_TARGET = "I=-30:TP=-1.5:LRA=11"
+_LOUDNORM_TARGET = "I=-26:TP=-1.5:LRA=11"
 ```
 
 ---
@@ -130,11 +130,11 @@ _LOUDNORM_TARGET = "I=-30:TP=-1.5:LRA=11"
 
 | # | Path | Effective level |
 |---|------|----------------|
-| 1 | Custom audio (single) | -30 LUFS (two-pass) — unchanged |
-| 2 | NFL mixed (single) | **-30 LUFS** (both streams normalized, no amix penalty) |
-| 3 | Plain TTS cached (single) | -30 LUFS (**two-pass** now) |
-| 4 | Plain TTS realtime (single) | ~-30 LUFS (single-pass — acceptable) |
-| 5 | Batch NFL mixed | **-30 LUFS** (both streams normalized, no amix penalty) |
-| 6 | Batch plain TTS | ~-30 LUFS (single-pass — realtime generated) |
-| 7 | `play_tts_text` | ~-30 LUFS (single-pass — realtime generated) |
+| 1 | Custom audio (single) | -26 LUFS (two-pass) — unchanged |
+| 2 | NFL mixed (single) | **-26 LUFS** (both streams normalized, no amix penalty) |
+| 3 | Plain TTS cached (single) | -26 LUFS (**two-pass** now) |
+| 4 | Plain TTS realtime (single) | ~-26 LUFS (single-pass — acceptable) |
+| 5 | Batch NFL mixed | **-26 LUFS** (both streams normalized, no amix penalty) |
+| 6 | Batch plain TTS | ~-26 LUFS (single-pass — realtime generated) |
+| 7 | `play_tts_text` | ~-26 LUFS (single-pass — realtime generated) |
 | 8-11 | `!testaudio` variants | match their respective paths above |

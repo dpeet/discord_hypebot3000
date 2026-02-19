@@ -16,14 +16,15 @@ The bot has two audio outcomes when a user joins voice: (1) custom pre-generated
 
 ### 1.1 File Organization
 
-- [x] Create `audio/walkon/` directory, move 15 user walk-on files
-- [x] Create `audio/nfl/` directory, move 4 NFL theme files
-- [x] Update `audio/audio_mapping.json` with `walkon/` prefix paths
+- [x] Create `audio/content/walkon/` directory, move 15 user walk-on files
+- [x] Create `audio/content/nfl/` directory, move 4 NFL theme files
+- [x] Update `audio/audio_mapping.json` with `content/walkon/` prefix paths
 
 ```
 audio/
-  walkon/          # User-specific walk-on music
-  nfl/             # NFL production themes
+  content/walkon/  # User-specific walk-on music
+  content/nfl/     # NFL production themes
+  cache/           # Machine output (TTS cache, previews)
   audio_mapping.json
   nfl_themes.json
   pronunciations.json
@@ -36,10 +37,10 @@ audio/
 ```json
 {
   "files": [
-    {"file": "nfl/ESPN Monday Night Football.mp3", "trim": [0, 12]},
-    {"file": "nfl/NBC Sunday Night Football Theme.mp3", "trim": [0, 12]},
-    {"file": "nfl/NFL on FOX - Version 2.mp3", "trim": [0, 12]},
-    {"file": "nfl/NFL on CBS - 2010.mp3", "trim": [0, 12]}
+    {"file": "content/nfl/ESPN Monday Night Football.mp3", "trim": [0, 12]},
+    {"file": "content/nfl/NBC Sunday Night Football Theme.mp3", "trim": [0, 12]},
+    {"file": "content/nfl/NFL on FOX - Version 2.mp3", "trim": [0, 12]},
+    {"file": "content/nfl/NFL on CBS - 2010.mp3", "trim": [0, 12]}
   ]
 }
 ```

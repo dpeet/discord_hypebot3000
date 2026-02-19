@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate TTS cache: pre-render all user x template combinations as MP3.
 
-Produces audio/tts_cache/{user_id}/{index:02d}.mp3 for every user in
+Produces audio/cache/tts_cache/{user_id}/{index:02d}.mp3 for every user in
 pronunciations.json x every template in GREETING_TEMPLATES.
 
 Usage:
@@ -25,7 +25,7 @@ import requests
 from hypebot3000 import GREETING_TEMPLATES, _compute_cache_hash, load_pronunciations
 
 AUDIO_DIR = Path(__file__).parent / "audio"
-CACHE_DIR = AUDIO_DIR / "tts_cache"
+CACHE_DIR = AUDIO_DIR / "cache" / "tts_cache"
 
 
 def generate_one(
@@ -133,7 +133,8 @@ def main() -> int:
     with open(meta_path, "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
 
-    print(f"\nDone in {elapsed:.0f}s: {actual - failures}/{actual} clips generated, {skipped} skipped")
+    ok = actual - failures
+    print(f"\nDone in {elapsed:.0f}s: {ok}/{actual} clips generated, {skipped} skipped")
     if failures:
         print(f"  {failures} failures")
 
