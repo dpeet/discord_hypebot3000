@@ -97,7 +97,7 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 announced_users: dict[int, set[int]] = defaultdict(set)
 
 # Queue infrastructure for batched announcements
-# Key: guild_id -> Queue of (members, channel, path, cleanup, measurements, skip_loudnorm)
+# Key: guild_id -> Queue of (members, channel, path, cleanup, measurements, skip_loudnorm, trim)
 audio_queues: dict[int, asyncio.Queue] = {}
 queue_consumers: dict[int, asyncio.Task] = {}
 
@@ -159,8 +159,8 @@ def get_random_greeting(name: str) -> str:
     return template.format(name=name)
 
 
-# TTS pre-generation cache: audio/tts_cache/{user_id}/{index:02d}.mp3
-TTS_CACHE_DIR = Path(AUDIO_MAPPING_PATH).parent / "tts_cache"
+# TTS pre-generation cache: audio/cache/tts_cache/{user_id}/{index:02d}.mp3
+TTS_CACHE_DIR = Path(AUDIO_MAPPING_PATH).parent / "cache" / "tts_cache"
 
 
 def get_cached_tts(user_id: int) -> tuple[str, str] | None:
@@ -281,18 +281,29 @@ def _loudnorm_filter(measurements: dict[str, str] | None = None) -> str:
 def get_ffmpeg_options(
     loudnorm_measurements: dict[str, str] | None = None,
     skip_loudnorm: bool = False,
+    trim: list[float] | None = None,
 ) -> str | None:
     """Build FFmpeg options for loudness normalization and silence padding.
 
     If loudnorm_measurements is provided, uses two-pass (measured) loudnorm.
     Otherwise falls back to single-pass (estimated) loudnorm.
     skip_loudnorm=True skips loudnorm (for pre-mixed audio that's already normalized).
+    trim=[start, end] applies atrim + fades (0.3s in, 0.5s out).
     """
     filters = []
+    if trim:
+        filters.append(f"atrim=start={trim[0]}:end={trim[1]}")
+        filters.append("asetpts=PTS-STARTPTS")
+        filters.append("afade=t=in:d=0.3")
+        trim_duration = trim[1] - trim[0]
+        fade_out_start = max(0, trim_duration - 0.5)
+        filters.append(f"afade=t=out:st={fade_out_start}:d=0.5")
     if AUDIO_PADDING_START_MS > 0:
         filters.append(f"adelay=delays={AUDIO_PADDING_START_MS}:all=1")
     if not skip_loudnorm:
-        filters.append(_loudnorm_filter(loudnorm_measurements))
+        # When trimming, cached measurements are for the full file — use single-pass
+        # on the trimmed segment instead for accurate normalization
+        filters.append(_loudnorm_filter(None if trim else loudnorm_measurements))
     # Hard limiter safety net for edge cases (very short clips, extreme transients)
     filters.append("alimiter=limit=0.9")
     if AUDIO_PADDING_END_MS > 0:
@@ -365,8 +376,6 @@ async def _warmup_loudnorm_cache() -> None:
     # Walk-on files from audio_mapping.json
     mapping = load_audio_mapping()
     for audio_files in mapping.values():
-        if isinstance(audio_files, str):
-            audio_files = [audio_files]
         for f in audio_files:
             p = (audio_dir / f).resolve()
             if not p.is_relative_to(audio_dir):
@@ -409,9 +418,36 @@ def _load_json_mapping(path: Path) -> dict:
         return {}
 
 
-def load_audio_mapping() -> dict[str, str | list[str]]:
-    """Load user->audio mapping from JSON file. Values can be string or list."""
+def load_audio_mapping() -> dict[str, list[str]]:
+    """Load user->audio mapping from JSON file. Values are lists of filenames."""
     return _load_json_mapping(Path(AUDIO_MAPPING_PATH))
+
+
+def load_file_metadata() -> dict[str, dict]:
+    """Load file metadata (trim, etc.) from JSON. Keys are audio-dir-relative paths."""
+    path = Path(AUDIO_MAPPING_PATH).parent / "file_metadata.json"
+    return _load_json_mapping(path)
+
+
+def get_file_trim(file_path: str) -> list[float] | None:
+    """Get trim [start, end] for a file, or None. file_path is absolute."""
+    audio_dir = Path(AUDIO_MAPPING_PATH).parent.resolve()
+    try:
+        rel = str(Path(file_path).resolve().relative_to(audio_dir))
+    except ValueError:
+        return None
+    meta = load_file_metadata().get(rel)
+    if not meta:
+        return None
+    trim = meta.get("trim")
+    if trim is not None and (
+        not isinstance(trim, list) or len(trim) != 2
+        or not all(isinstance(v, int | float) for v in trim)
+        or trim[0] < 0 or trim[1] <= trim[0]
+    ):
+        logger.warning("Invalid trim %r for %s, ignoring", trim, rel)
+        return None
+    return trim
 
 
 def load_pronunciations() -> dict[str, str]:
@@ -531,7 +567,7 @@ async def mix_tts_with_nfl(
 
     trim_start, trim_end = trim[0], trim[1]
     nfl_duration = trim_end - trim_start
-    fade_out_start = max(0, nfl_duration - 2)
+    fade_out_start = max(0, nfl_duration - 0.5)
 
     # Calculate end-aligned TTS delay: pad TTS with 2s silence, align to end of NFL
     tts_dur = await _probe_duration(tts_path)
@@ -545,8 +581,8 @@ async def mix_tts_with_nfl(
     nfl_filters = [
         f"atrim=start={trim_start}:end={trim_end}",
         "asetpts=PTS-STARTPTS",
-        "afade=t=in:d=0.5",
-        f"afade=t=out:st={fade_out_start}:d=2",
+        "afade=t=in:d=0.3",
+        f"afade=t=out:st={fade_out_start}:d=0.5",
         _loudnorm_filter(nfl_loudnorm),
         "volume=1.0",
     ]
@@ -606,33 +642,28 @@ def user_has_custom_audio(user_id: int) -> bool:
     audio_files = mapping.get(str(user_id))
     if not audio_files:
         return False
-    if isinstance(audio_files, str):
-        audio_files = [audio_files]
     audio_dir = Path(AUDIO_MAPPING_PATH).parent
     return any((audio_dir / f).exists() for f in audio_files)
 
 
-def get_user_audio(user_id: int) -> str | None:
+def get_user_audio(user_id: int) -> tuple[str, list[float] | None] | None:
     """Get audio file path for a user, with random selection from mapped files.
 
-    Returns path to a random valid audio file for the user, or DEFAULT_WALKON_AUDIO,
-    or None if no audio is available.
+    Returns (path, trim_or_None) for a random valid audio file,
+    or (default_path, None), or None if no audio is available.
     """
     mapping = load_audio_mapping()
     audio_files = mapping.get(str(user_id))
 
     if audio_files:
-        # Normalize to list
-        if isinstance(audio_files, str):
-            audio_files = [audio_files]
-
         # Filter to existing files
         audio_dir = Path(AUDIO_MAPPING_PATH).parent
-        valid_files = [f for f in audio_files if (audio_dir / f).exists()]
+        valid = [f for f in audio_files if (audio_dir / f).exists()]
 
-        if valid_files:
-            chosen = random.choice(valid_files)
-            return str(audio_dir / chosen)
+        if valid:
+            chosen = random.choice(valid)
+            path = str(audio_dir / chosen)
+            return (path, get_file_trim(path))
         else:
             logger.warning("No valid audio files found for user %s", user_id)
 
@@ -640,7 +671,7 @@ def get_user_audio(user_id: int) -> str | None:
     if DEFAULT_WALKON_AUDIO:
         default_path = Path(DEFAULT_WALKON_AUDIO)
         if default_path.exists():
-            return str(default_path)
+            return (str(default_path), None)
         logger.warning("Default audio file not found: %s", DEFAULT_WALKON_AUDIO)
 
     return None
@@ -793,11 +824,12 @@ async def audio_queue_consumer(guild_id: int) -> None:
                 queue.task_done()
                 continue
 
-            members, voice_channel, audio_path, cleanup, measurements, skip_loudnorm = item
+            members, voice_channel, audio_path, cleanup, measurements, skip_loudnorm, trim = item
 
             try:
                 await play_queued_audio(
                     members, voice_channel, audio_path, cleanup, measurements, skip_loudnorm,
+                    trim,
                 )
             except Exception as e:
                 logger.exception("Error playing queued audio: %s", e)
@@ -826,6 +858,7 @@ async def play_queued_audio(
     cleanup: bool = False,
     loudnorm_measurements: dict[str, str] | None = None,
     skip_loudnorm: bool = False,
+    trim: list[float] | None = None,
 ) -> None:
     """Play audio from queue. Serialization handled by queue consumer."""
     guild = voice_channel.guild
@@ -876,7 +909,8 @@ async def play_queued_audio(
             bot.loop.call_soon_threadsafe(done.set)
 
         audio_source = discord.FFmpegOpusAudio(
-            audio_path, options=get_ffmpeg_options(loudnorm_measurements, skip_loudnorm),
+            audio_path,
+            options=get_ffmpeg_options(loudnorm_measurements, skip_loudnorm, trim),
             before_options="-loglevel error",
         )
         vc.play(audio_source, after=after_playback)
@@ -907,11 +941,12 @@ def queue_audio(
     cleanup: bool = False,
     loudnorm_measurements: dict[str, str] | None = None,
     skip_loudnorm: bool = False,
+    trim: list[float] | None = None,
 ) -> None:
     """Add audio to guild queue. Non-blocking."""
     ensure_queue_consumer(guild_id)
     audio_queues[guild_id].put_nowait(
-        (members, voice_channel, audio_path, cleanup, loudnorm_measurements, skip_loudnorm)
+        (members, voice_channel, audio_path, cleanup, loudnorm_measurements, skip_loudnorm, trim)
     )
 
 
@@ -940,12 +975,13 @@ async def play_walkon_for_user(
         audio_type = "custom"
 
     if audio_type == "custom" and has_custom:
-        audio_path = get_user_audio(member.id)
-        if audio_path:
+        result = get_user_audio(member.id)
+        if result:
+            audio_path, trim = result
             measurements = await analyze_loudness(audio_path)
             queue_audio(
                 guild_id, members, voice_channel, audio_path,
-                cleanup=False, loudnorm_measurements=measurements,
+                cleanup=False, loudnorm_measurements=measurements, trim=trim,
             )
             return "audio"
         # Fall through to NFL if custom audio somehow failed
@@ -1503,12 +1539,18 @@ async def myaudio_command(ctx: commands.Context) -> None:
 
     if user_audio:
         audio_dir = Path(AUDIO_MAPPING_PATH).parent
-        # Normalize to list
-        audio_files = [user_audio] if isinstance(user_audio, str) else user_audio
 
         # Check which files exist
-        valid = [f for f in audio_files if (audio_dir / f).exists()]
-        missing = [f for f in audio_files if f not in valid]
+        valid = [f for f in user_audio if (audio_dir / f).exists()]
+        missing = [f for f in user_audio if f not in valid]
+
+        def _fmt_file(f: str) -> str:
+            trim = get_file_trim(str(audio_dir / f))
+            if trim:
+                start_m, start_s = divmod(int(trim[0]), 60)
+                end_m, end_s = divmod(int(trim[1]), 60)
+                return f"{f} [{start_m}:{start_s:02d}-{end_m}:{end_s:02d}]"
+            return f
 
         if valid:
             custom_pct = int(AUDIO_WEIGHT_CUSTOM * 100)
@@ -1519,9 +1561,9 @@ async def myaudio_command(ctx: commands.Context) -> None:
             )
 
             if len(valid) == 1:
-                await ctx.send(f"✓ Your walk-on audio: `{valid[0]}`\n{weight_note}")
+                await ctx.send(f"✓ Your walk-on audio: `{_fmt_file(valid[0])}`\n{weight_note}")
             else:
-                files_list = ", ".join(f"`{f}`" for f in valid)
+                files_list = ", ".join(f"`{_fmt_file(f)}`" for f in valid)
                 await ctx.send(
                     f"✓ Your walk-on audio ({len(valid)} files): {files_list}\n"
                     f"_Random selection from list_\n{weight_note}"
@@ -1554,7 +1596,8 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
         !testaudio music [@user] - Force play the custom audio file
         !testaudio nfl [@user]  - Force play NFL intro (TTS + NFL background)
         !testaudio tts [@user]  - Force play TTS greeting only
-        !testaudio file <name>  - Play a specific audio file by filename
+        !testaudio file <name>  - Play a specific audio file (trimmed if metadata exists)
+        !testaudio file <name> full - Play full file (skip trim)
         !testaudio list         - List all audio files
         !testaudio list [@user] - List a user's configured audio files
         !testaudio Hello world  - Play TTS with custom text
@@ -1624,27 +1667,29 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
         return
 
     if mode == "file":
-        # Play a specific audio file by name
+        # Play a specific audio file by name (append "full" to skip trim)
         if not arg:
-            await ctx.send("❌ Usage: `!testaudio file <filename>`")
+            await ctx.send("❌ Usage: `!testaudio file <filename>` (append `full` for untrimmed)")
             return
+        play_full = False
+        if arg.lower().endswith(" full"):
+            play_full = True
+            arg = arg.rsplit(" ", 1)[0]
         audio_dir = Path(AUDIO_MAPPING_PATH).parent.resolve()
-        audio_exts = (".mp3", ".wav", ".ogg", ".flac")
-        # Try exact match first, then fuzzy match without extension
-        audio_path = (audio_dir / arg).resolve()
-        if not audio_path.is_relative_to(audio_dir):
-            await ctx.send("❌ Invalid filename")
-            return
-        if not audio_path.is_file():
-            matches = [
-                f for f in audio_dir.iterdir()
-                if f.is_file() and f.suffix in audio_exts and f.stem.lower() == arg.lower()
-            ]
-            if matches:
-                audio_path = matches[0]
-        if not audio_path.is_file():
+        content_dir = audio_dir / "content"
+        audio_exts = (".mp3", ".wav", ".ogg", ".flac", ".m4a")
+        matches = [
+            f for f in content_dir.rglob("*")
+            if f.is_file() and f.suffix in audio_exts and f.stem.lower() == arg.lower()
+        ]
+        if not matches:
             await ctx.send(f"❌ File not found: `{arg}`")
             return
+        audio_path = matches[0]
+        if not audio_path.resolve().is_relative_to(audio_dir):
+            await ctx.send("❌ Invalid filename")
+            return
+        trim = None if play_full else get_file_trim(str(audio_path))
         measurements = await analyze_loudness(str(audio_path))
         queue_audio(
             guild_id=ctx.guild.id,  # type: ignore[union-attr]
@@ -1653,13 +1698,26 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
             audio_path=str(audio_path),
             cleanup=False,
             loudnorm_measurements=measurements,
+            trim=trim,
         )
-        await ctx.send(f"✓ Playing `{arg}`")
+        stem = audio_path.stem
+        if play_full:
+            await ctx.send(f"✓ Playing `{stem}` (full)")
+        elif trim:
+            start_m, start_s = divmod(int(trim[0]), 60)
+            end_m, end_s = divmod(int(trim[1]), 60)
+            await ctx.send(
+                f"✓ Playing `{stem}` [{start_m}:{start_s:02d}-{end_m}:{end_s:02d}]"
+                f' (add "full" for untrimmed)'
+            )
+        else:
+            await ctx.send(f"✓ Playing `{stem}`")
     elif mode == "music":
         # Force play custom audio file
         assert target_user is not None
-        audio_path = get_user_audio(target_user.id)
-        if audio_path:
+        result = get_user_audio(target_user.id)
+        if result:
+            audio_path, trim = result
             measurements = await analyze_loudness(audio_path)
             queue_audio(
                 guild_id=ctx.guild.id,  # type: ignore[union-attr]
@@ -1668,6 +1726,7 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
                 audio_path=audio_path,
                 cleanup=False,
                 loudnorm_measurements=measurements,
+                trim=trim,
             )
             await ctx.send(f"✓ Playing audio file for {target_user.display_name}")
         else:
@@ -1725,13 +1784,11 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
 
 
 async def _resolve_audio_users(
-    guild: discord.Guild, mapping: dict[str, str | list[str]],
+    guild: discord.Guild, mapping: dict[str, list[str]],
 ) -> list[tuple[str, list[str]]]:
     """Resolve user IDs to display names and normalize file lists."""
     results = []
     for user_id, audio_files in mapping.items():
-        if isinstance(audio_files, str):
-            audio_files = [audio_files]
         member = guild.get_member(int(user_id))
         if not member:
             with contextlib.suppress(discord.NotFound):

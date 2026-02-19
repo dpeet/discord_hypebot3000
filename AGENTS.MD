@@ -35,9 +35,9 @@ Single-file bot (`hypebot3000.py`) + CLI test tool (`test_audio.py`). Core flows
 4. **Walk-on Resolution** (`play_walkon_for_user`): Shared function used by both `flush_batch` and `!testaudio`. Three-way flow: custom audio → NFL intro → plain TTS
 5. **NFL Intro Mixing** (`mix_tts_with_nfl`): Pre-mixes TTS greeting + NFL background music via FFmpeg filter_complex into a temp WAV. Both streams independently loudnorm-normalized before mixing with `amix(normalize=0)`. End-aligned: TTS padded with 2s silence, delayed so it finishes when NFL clip ends. NFL themes configured in `audio/nfl_themes.json` with per-file trim points
 5a. **TTS Generation** (`generate_tts_audio`): Cascade of OpenAI-compatible APIs — Qwen3-TTS (sports-caster voice) → Kokoro → espeak. Shared `_generate_openai_tts()` handles both API backends
-6. **Audio Resolution** (`get_user_audio`): user mapping (random selection from list) → default audio
+6. **Audio Resolution** (`get_user_audio`): user mapping (random selection from list) → `get_file_trim()` for trim lookup → default audio
 7. **Audio Playback** (`queue_audio` → `audio_queue_consumer` → `play_queued_audio`): Per-guild async queue, joins voice channel, plays via FFmpeg with loudnorm + alimiter, auto-disconnects after idle
-7a. **Volume Normalization**: All audio normalized to `-30 LUFS` via `_loudnorm_filter()` helper (`_LOUDNORM_TARGET` constant). Two-pass (measured) for static files pre-analyzed at startup via `_warmup_loudnorm_cache()`; single-pass (estimated) for realtime-generated TTS. NFL mixes have both streams independently normalized before `amix(normalize=0)`, plus a final loudnorm pass at playback for consistent integrated loudness
+7a. **Volume Normalization**: All audio normalized to `-26 LUFS` via `_loudnorm_filter()` helper (`_LOUDNORM_TARGET` constant). Two-pass (measured) for static files pre-analyzed at startup via `_warmup_loudnorm_cache()`; single-pass (estimated) for realtime-generated TTS. NFL mixes have both streams independently normalized before `amix(normalize=0)`, plus a final loudnorm pass at playback for consistent integrated loudness
 8. **Pronunciation Mapping** (`get_spoken_name`): Maps unpronounceable Discord usernames to speakable text for TTS
 9. **HTTP Test Endpoint** (`handle_test_audio` on port 8765): Localhost-only endpoint for `test_audio.py` CLI
 
@@ -52,13 +52,14 @@ All via environment variables (see `.env.example`):
 - `QWEN_TTS_URL`, `QWEN_TTS_VOICE`, `QWEN_TTS_MODEL` for primary TTS (Qwen3-TTS with sports-caster voice)
 - `TTS_API_URL`, `TTS_API_VOICE`, `TTS_API_MODEL` for fallback TTS (Kokoro)
 - TTS cascade: Qwen3-TTS → Kokoro → espeak
-- Audio mappings in `audio/audio_mapping.json` (user ID → filename or list of filenames in `audio/walkon/`)
-- NFL theme config in `audio/nfl_themes.json` (file paths in `audio/nfl/` with trim points)
+- Audio mappings in `audio/audio_mapping.json` (user ID → list of filenames in `audio/content/walkon/`)
+- File metadata in `audio/file_metadata.json` (audio-dir-relative path → `{trim}` etc.)
+- NFL theme config in `audio/nfl_themes.json` (file paths in `audio/content/nfl/` with trim points)
 - Pronunciation mappings in `audio/pronunciations.json` (user ID → `{displayName, pronunciation}`)
 
 ## TTS Pre-Generation Cache
 
-Qwen3-TTS (~30s/clip on CPU) is pre-generated offline. All user x template combos stored as MP3 in `audio/tts_cache/{user_id}/{index:02d}.mp3`.
+Qwen3-TTS (~30s/clip on CPU) is pre-generated offline. All user x template combos stored as MP3 in `audio/cache/tts_cache/{user_id}/{index:02d}.mp3`.
 
 **Generator:** `generate_tts_cache.py` — standalone sync script, imports templates/pronunciations from `hypebot3000.py`
 ```bash
@@ -69,7 +70,7 @@ uv run python generate_tts_cache.py --url http://localhost:8880 --model kokoro -
 
 **Bot behavior:** `get_cached_tts(user_id)` picks a random cached MP3. Used in both NFL and plain TTS branches of `play_walkon_for_user()`. Cache miss (new user, no cache dir) falls through to real-time Kokoro (~0.7s). Cached files are pre-analyzed for two-pass loudnorm at startup alongside walk-on and NFL files.
 
-**Staleness detection:** On startup, `_check_tts_cache_staleness()` compares SHA256 of `GREETING_TEMPLATES` + `pronunciations.json` against `audio/tts_cache/.cache_meta.json`. Logs warning if stale, info if valid. Stale cache still works — just may not match current templates.
+**Staleness detection:** On startup, `_check_tts_cache_staleness()` compares SHA256 of `GREETING_TEMPLATES` + `pronunciations.json` against `audio/cache/tts_cache/.cache_meta.json`. Logs warning if stale, info if valid. Stale cache still works — just may not match current templates.
 
 **Multi-user batches:** Not cached (combinatorial). Always generated real-time.
 

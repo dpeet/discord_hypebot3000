@@ -1,7 +1,13 @@
 {
-  "_comment": "Map Discord user IDs to audio files. Values can be a single file or list for random selection.",
+  "_comment": "Map Discord user IDs to walk-on audio files. Values are lists of filenames (relative to audio/ dir) for random selection.",
   "_instructions": "Get user IDs: Enable Developer Mode in Discord settings, right-click user, Copy User ID",
-  "_note": "Audio plays with AUDIO_PLAY_CHANCE probability (default 33%). When skipped, TTS fallback is used.",
-  "123456789012345678": ["entrance1.mp3", "entrance2.mp3", "entrance3.mp3"],
-  "987654321098765432": ["dramatic.mp3"]
+  "_note": "Audio type is weighted random: custom music, NFL intro, or TTS. See AUDIO_WEIGHT_* env vars. File trim points are in file_metadata.json.",
+  "123456789012345678": [
+    "content/walkon/entrance1.mp3",
+    "content/walkon/entrance2.mp3",
+    "content/walkon/entrance3.mp3"
+  ],
+  "987654321098765432": [
+    "content/walkon/dramatic.mp3"
+  ]
 }

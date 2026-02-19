@@ -68,31 +68,32 @@ TTS_FALLBACK_ENABLED=true
 ### 4. Set Up Audio (Optional)
 
 ```bash
-mkdir -p audio/walkon audio/nfl
+mkdir -p audio/content/walkon audio/content/nfl
 cp audio_mapping.json.example audio/audio_mapping.json
 ```
 
 Edit `audio/audio_mapping.json`:
 ```json
 {
-  "123456789012345678": ["walkon/entrance1.mp3", "walkon/entrance2.mp3"],
-  "987654321098765432": ["walkon/dramatic.mp3"]
+  "123456789012345678": ["content/walkon/entrance1.mp3", "content/walkon/entrance2.mp3"],
+  "987654321098765432": ["content/walkon/dramatic.mp3"]
 }
 ```
 
-- Values can be a single filename or list for random selection
+- Values are lists of filenames (relative to `audio/` dir) for random selection
 - Audio type is chosen by weighted random: custom (50%), NFL intro (30%), plain TTS (20%)
 - Users without custom audio get proportional NFL/TTS split
+- File trim points (optional) are in `audio/file_metadata.json`
 
 Get user IDs: Right-click user in Discord → **Copy User ID**
 
-Place walk-on audio files in `audio/walkon/` and NFL themes in `audio/nfl/`.
+Place walk-on audio files in `audio/content/walkon/` and NFL themes in `audio/content/nfl/`.
 
 NFL themes are configured in `audio/nfl_themes.json`:
 ```json
 {
   "files": [
-    {"file": "nfl/ESPN Monday Night Football.mp3", "trim": [0, 12]}
+    {"file": "content/nfl/ESPN Monday Night Football.mp3", "trim": [0, 12]}
   ]
 }
 ```
@@ -160,7 +161,8 @@ uv run python hypebot3000.py
 | `!testaudio music [@user]` | Force play custom audio file |
 | `!testaudio nfl [@user]` | Force play NFL intro (TTS + NFL background) |
 | `!testaudio tts [@user]` | Force play plain TTS greeting |
-| `!testaudio file <name>` | Play a specific audio file by name |
+| `!testaudio file <name>` | Play a specific audio file (trimmed if metadata exists) |
+| `!testaudio file <name> full` | Play full file (skip trim) |
 | `!testaudio list` | List all users and their audio files |
 | `!testaudio Hello world` | Play TTS with custom text |
 | `!test` | Send a test announcement |
@@ -170,7 +172,7 @@ uv run python hypebot3000.py
 
 Audio type is chosen by weighted random (`AUDIO_WEIGHT_*` env vars):
 
-1. **Custom** (50%): User's mapped audio from `audio/walkon/`
+1. **Custom** (50%): User's mapped audio from `audio/content/walkon/`
 2. **NFL** (30%): TTS greeting mixed over NFL production background music
 3. **TTS** (20%): Plain TTS greeting
 
@@ -178,7 +180,7 @@ Fallback chain within each type: custom audio → NFL intro → plain TTS → si
 
 TTS cascade: Qwen3-TTS (sports-caster voice) → Kokoro → espeak.
 
-Pre-generated TTS cache (`audio/tts_cache/`) provides instant playback for known users. Cache misses fall through to real-time Kokoro (~0.7s).
+Pre-generated TTS cache (`audio/cache/tts_cache/`) provides instant playback for known users. Cache misses fall through to real-time Kokoro (~0.7s).
 
 ## Configuration Reference
 
