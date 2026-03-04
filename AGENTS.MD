@@ -76,5 +76,11 @@ uv run python generate_tts_cache.py --url http://localhost:8880 --model kokoro -
 
 ## Dependencies
 
-- Runtime: discord.py[voice], requests (for TTS API)
+- Runtime: discord.py[voice], davey (DAVE E2EE), requests (for TTS API)
 - System: ffmpeg (audio playback), espeak (TTS fallback)
+
+## Docs
+
+- `docs/complete/` — finished feature design docs
+- `docs/todo/` — planned feature specs
+- `docs/audio-mix-playground.html` — interactive HTML playground for visualizing/tuning the FFmpeg audio mixing pipeline (timeline, weights, filter chains). No external deps.

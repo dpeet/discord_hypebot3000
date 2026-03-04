@@ -884,19 +884,23 @@ async def play_queued_audio(
                     vc = connect_task.result() if connect_task.done() else await connect_task
                 except BaseException as e:
                     logger.debug("Pre-connect task failed, connecting directly: %s", e)
-                    # Pre-connect may have succeeded despite the error (stale client)
                     vc = get_voice_client(guild)
                     if vc is None or not vc.is_connected():
                         vc = await voice_channel.connect()
             else:
                 vc = await voice_channel.connect()
 
+        # Verify actually connected (discord.py can return from connect without
+        # a live connection if all internal retries were exhausted)
+        if not vc.is_connected():
+            logger.warning("Voice connect returned but not actually connected, skipping audio")
+            if cleanup:
+                _cleanup_temp_audio(audio_path)
+            return
+
         # Ensure we're in the right channel (user may have switched after pre-connect)
         if vc.channel != voice_channel:
             await vc.move_to(voice_channel)
-
-        # vc is guaranteed non-None at this point
-        assert vc is not None
 
         # Play with completion event
         done = asyncio.Event()
