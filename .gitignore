@@ -12,7 +12,4 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
-# uv (lock file should be committed for reproducibility)
-
-# Audio files (optional, user-specific)
-audio/
+audio/cache
