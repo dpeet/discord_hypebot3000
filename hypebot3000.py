@@ -437,9 +437,18 @@ def get_file_trim(file_path: str) -> list[float] | None:
     except ValueError:
         return None
     meta = load_file_metadata().get(rel)
-    if not meta:
+    trim = None
+    if meta:
+        trim = meta.get("trim")
+    if trim is None:
+        # Check NFL themes as fallback
+        abs_path = str(Path(file_path).resolve())
+        for theme in load_nfl_themes():
+            if theme.get("file") == abs_path:
+                trim = theme.get("trim")
+                break
+    if trim is None:
         return None
-    trim = meta.get("trim")
     if trim is not None and (
         not isinstance(trim, list) or len(trim) != 2
         or not all(isinstance(v, int | float) for v in trim)
