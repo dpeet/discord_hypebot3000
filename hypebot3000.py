@@ -12,6 +12,7 @@ import sys
 import tempfile
 from collections import defaultdict
 from pathlib import Path
+from typing import cast
 
 import discord
 from aiohttp import web
@@ -83,7 +84,8 @@ def _get_float_env(name: str, default: float, min_val: float = 0.0, max_val: flo
 
 # Weighted random audio type selection (must sum to ~1.0, normalized at use)
 AUDIO_WEIGHT_CUSTOM = _get_float_env("AUDIO_WEIGHT_CUSTOM", 0.50)
-AUDIO_WEIGHT_NFL = _get_float_env("AUDIO_WEIGHT_NFL", 0.30)
+# AUDIO_WEIGHT_NFL is the legacy name for the intro-type weight; honored as a fallback.
+AUDIO_WEIGHT_INTRO = _get_float_env("AUDIO_WEIGHT_INTRO", _get_float_env("AUDIO_WEIGHT_NFL", 0.30))
 AUDIO_WEIGHT_TTS = _get_float_env("AUDIO_WEIGHT_TTS", 0.20)
 
 # Bot setup with necessary intents
@@ -369,7 +371,7 @@ async def analyze_loudness(audio_path: str) -> dict[str, str] | None:
 
 
 async def _warmup_loudnorm_cache() -> None:
-    """Pre-analyze all mapped audio and NFL theme files at startup (no timeout)."""
+    """Pre-analyze all mapped audio and intro theme files at startup (no timeout)."""
     audio_dir = Path(AUDIO_MAPPING_PATH).parent.resolve()
     paths: set[str] = set()
 
@@ -384,8 +386,8 @@ async def _warmup_loudnorm_cache() -> None:
             if p.exists():
                 paths.add(str(p))
 
-    # NFL theme files from nfl_themes.json
-    for theme in load_nfl_themes():
+    # Intro theme files from active seasons (themes.json)
+    for theme in load_theme_pool():
         p = Path(theme["file"]).resolve()  # noqa: ASYNC240
         if p.exists():
             paths.add(str(p))
@@ -441,9 +443,9 @@ def get_file_trim(file_path: str) -> list[float] | None:
     if meta:
         trim = meta.get("trim")
     if trim is None:
-        # Check NFL themes as fallback
+        # Check intro theme pool as fallback
         abs_path = str(Path(file_path).resolve())
-        for theme in load_nfl_themes():
+        for theme in load_theme_pool():
             if theme.get("file") == abs_path:
                 trim = theme.get("trim")
                 break
@@ -473,27 +475,23 @@ def get_spoken_name(user_id: int, display_name: str) -> str:
     return display_name
 
 
-def load_nfl_themes() -> list[dict]:
-    """Load NFL theme config from nfl_themes.json."""
-    path = Path(AUDIO_MAPPING_PATH).parent / "nfl_themes.json"
-    if not path.exists():
+def _validate_theme_entries(entries: object, audio_dir: Path) -> list[dict]:
+    """Validate a season's file entries into [{file, trim}], skipping bad ones."""
+    if not isinstance(entries, list):
+        logger.warning("Theme files must be a list, got %r; skipping", type(entries).__name__)
         return []
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-    except (json.JSONDecodeError, OSError) as e:
-        logger.error("Failed to load nfl_themes.json: %s", e)
-        return []
-    audio_dir = path.parent.resolve()
     themes = []
-    for entry in data.get("files", []):
+    for entry in entries:
+        if not isinstance(entry, dict):
+            logger.warning("Theme entry must be an object, got %r; skipping", entry)
+            continue
         filepath = entry.get("file", "")
         resolved = (audio_dir / filepath).resolve()
         if not resolved.is_relative_to(audio_dir):
-            logger.warning("NFL theme path traversal rejected: %s", filepath)
+            logger.warning("Theme path traversal rejected: %s", filepath)
             continue
         if not resolved.is_file():
-            logger.warning("NFL theme not found: %s", filepath)
+            logger.warning("Theme file not found: %s", filepath)
             continue
         # Validate trim: must be [start, end] with end > start >= 0
         trim = entry.get("trim", [0, 10])
@@ -504,15 +502,70 @@ def load_nfl_themes() -> list[dict]:
             or trim[0] < 0
             or trim[1] <= trim[0]
         ):
-            logger.warning("NFL theme %s: invalid trim %r, using [0, 10]", filepath, trim)
+            logger.warning("Theme %s: invalid trim %r, using [0, 10]", filepath, trim)
             trim = [0, 10]
         themes.append({"file": str(resolved), "trim": trim})
     return themes
 
 
-def get_random_nfl_theme() -> tuple[str, list[float]] | None:
-    """Pick a random NFL theme. Returns (path, [start, end]) or None."""
-    themes = load_nfl_themes()
+def _load_active_seasons() -> tuple[list[str], list[dict]]:
+    """Load the intro theme pool from themes.json (union of active seasons).
+
+    Falls back to legacy nfl_themes.json when themes.json is absent, so an
+    un-migrated deploy keeps working. Returns (active_season_names, pool).
+    Any structural error degrades to an empty pool (intro type falls back to
+    plain TTS) rather than raising.
+    """
+    audio_dir = Path(AUDIO_MAPPING_PATH).parent.resolve()
+    path = audio_dir / "themes.json"
+    legacy = audio_dir / "nfl_themes.json"
+
+    if not path.exists():
+        if not legacy.exists():
+            return [], []
+        try:
+            with open(legacy, encoding="utf-8") as f:
+                data = json.load(f)
+            return ["nfl (legacy)"], _validate_theme_entries(data.get("files"), audio_dir)
+        except (json.JSONDecodeError, OSError, AttributeError, TypeError) as e:
+            logger.error("Failed to load legacy nfl_themes.json: %s", e)
+            return [], []
+
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        active = data.get("active", [])
+        seasons = data.get("seasons", {})
+        if not isinstance(active, list) or not isinstance(seasons, dict):
+            logger.error("themes.json: 'active' must be a list and 'seasons' an object")
+            return [], []
+        loaded_names: list[str] = []
+        pool: list[dict] = []
+        seen: set[str] = set()
+        for name in active:
+            season = seasons.get(name)
+            if not isinstance(season, dict):
+                logger.warning("themes.json: active season %r not defined; skipping", name)
+                continue
+            loaded_names.append(name)
+            for theme in _validate_theme_entries(season.get("files"), audio_dir):
+                if theme["file"] not in seen:  # dedupe files shared across seasons
+                    seen.add(theme["file"])
+                    pool.append(theme)
+        return loaded_names, pool
+    except (json.JSONDecodeError, OSError, AttributeError, TypeError) as e:
+        logger.error("Failed to load themes.json: %s", e)
+        return [], []
+
+
+def load_theme_pool() -> list[dict]:
+    """Return the intro background-music pool (union of active seasons)."""
+    return _load_active_seasons()[1]
+
+
+def get_random_theme() -> tuple[str, list[float]] | None:
+    """Pick a random intro theme. Returns (path, [start, end]) or None."""
+    themes = load_theme_pool()
     if not themes:
         return None
     theme = random.choice(themes)
@@ -520,17 +573,17 @@ def get_random_nfl_theme() -> tuple[str, list[float]] | None:
 
 
 def select_audio_type(has_custom: bool) -> str:
-    """Weighted random selection of audio type: 'custom', 'nfl', or 'tts'.
+    """Weighted random selection of audio type: 'custom', 'intro', or 'tts'.
 
     For users without custom audio, redistributes custom weight proportionally.
     """
     if has_custom:
-        types = ["custom", "nfl", "tts"]
-        weights = [AUDIO_WEIGHT_CUSTOM, AUDIO_WEIGHT_NFL, AUDIO_WEIGHT_TTS]
+        types = ["custom", "intro", "tts"]
+        weights = [AUDIO_WEIGHT_CUSTOM, AUDIO_WEIGHT_INTRO, AUDIO_WEIGHT_TTS]
     else:
         # No custom option — redistribute proportionally
-        types = ["nfl", "tts"]
-        weights = [AUDIO_WEIGHT_NFL, AUDIO_WEIGHT_TTS]
+        types = ["intro", "tts"]
+        weights = [AUDIO_WEIGHT_INTRO, AUDIO_WEIGHT_TTS]
     if not any(weights):
         return random.choice(types)
     return random.choices(types, weights=weights, k=1)[0]
@@ -558,16 +611,16 @@ async def _probe_duration(path: str) -> float | None:
         return None
 
 
-async def mix_tts_with_nfl(
+async def mix_tts_with_theme(
     tts_path: str,
-    nfl_path: str,
+    bg_path: str,
     trim: list[float],
-    nfl_loudnorm: dict[str, str] | None = None,
+    bg_loudnorm: dict[str, str] | None = None,
     tts_loudnorm: dict[str, str] | None = None,
 ) -> str | None:
-    """Pre-mix TTS greeting with NFL background audio using FFmpeg amix.
+    """Pre-mix TTS greeting with themed background audio using FFmpeg amix.
 
-    TTS is end-aligned with 2s padding: NFL plays ~6s before TTS starts,
+    TTS is end-aligned with 2s padding: background plays ~6s before TTS starts,
     TTS speaks, then 2s of music-only outro before fadeout.
     Returns path to mixed temp WAV file, or None on failure.
     """
@@ -575,24 +628,24 @@ async def mix_tts_with_nfl(
     os.close(fd)
 
     trim_start, trim_end = trim[0], trim[1]
-    nfl_duration = trim_end - trim_start
-    fade_out_start = max(0, nfl_duration - 0.5)
+    bg_duration = trim_end - trim_start
+    fade_out_start = max(0, bg_duration - 0.5)
 
-    # Calculate end-aligned TTS delay: pad TTS with 2s silence, align to end of NFL
+    # Calculate end-aligned TTS delay: pad TTS with 2s silence, align to end of background
     tts_dur = await _probe_duration(tts_path)
     if tts_dur:
         tts_effective = tts_dur + 2.0  # TTS + 2s outro padding
-        delay_ms = int(max(0, (nfl_duration - tts_effective)) * 1000)
+        delay_ms = int(max(0, (bg_duration - tts_effective)) * 1000)
     else:
         delay_ms = 6000  # Fallback: 6s fixed delay if probe fails
 
-    # Build NFL background filter chain
-    nfl_filters = [
+    # Build background filter chain
+    bg_filters = [
         f"atrim=start={trim_start}:end={trim_end}",
         "asetpts=PTS-STARTPTS",
         "afade=t=in:d=0.3",
         f"afade=t=out:st={fade_out_start}:d=0.5",
-        _loudnorm_filter(nfl_loudnorm),
+        _loudnorm_filter(bg_loudnorm),
         "volume=1.0",
     ]
 
@@ -604,7 +657,7 @@ async def mix_tts_with_nfl(
     ]
 
     filter_complex = (
-        f"[1:a]{','.join(nfl_filters)}[bg];"
+        f"[1:a]{','.join(bg_filters)}[bg];"
         f"[0:a]{','.join(tts_filters)}[tts];"
         f"[tts][bg]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0[out]"
     )
@@ -612,7 +665,7 @@ async def mix_tts_with_nfl(
     cmd = [
         "ffmpeg", "-hide_banner", "-loglevel", "error",
         "-i", tts_path,
-        "-i", nfl_path,
+        "-i", bg_path,
         "-filter_complex", filter_complex,
         "-map", "[out]",
         "-ar", "48000", "-ac", "2",
@@ -630,7 +683,7 @@ async def mix_tts_with_nfl(
             logger.error("FFmpeg mix failed: %s", stderr.decode(errors="replace"))
             Path(out_path).unlink(missing_ok=True)  # noqa: ASYNC240
             return None
-        logger.info("Mixed TTS + NFL audio: %s", out_path)
+        logger.info("Mixed TTS + theme audio: %s", out_path)
         return out_path
     except TimeoutError:
         logger.error("FFmpeg mix timed out")
@@ -787,7 +840,8 @@ def _cleanup_temp_audio(audio_path: str) -> None:
 
 def get_voice_client(guild: discord.Guild) -> discord.VoiceClient | None:
     """Get the bot's voice client for a guild."""
-    return discord.utils.get(bot.voice_clients, guild=guild)  # type: ignore[return-value]
+    # We only ever open VoiceClient connections, so narrow from VoiceProtocol.
+    return cast("discord.VoiceClient | None", discord.utils.get(bot.voice_clients, guild=guild))
 
 
 def ensure_queue_consumer(guild_id: int) -> None:
@@ -972,10 +1026,10 @@ async def play_walkon_for_user(
 ) -> str:
     """Queue single-user walk-on audio with weighted type selection.
 
-    Audio types: custom music, NFL intro (TTS + NFL background), or plain TTS.
-    force_type: "custom", "nfl", or "tts" to override weighted selection.
+    Audio types: custom music, themed intro (TTS + background music), or plain TTS.
+    force_type: "custom", "intro", or "tts" to override weighted selection.
 
-    Returns status: "audio", "nfl", "tts", "tts_failed", or "none".
+    Returns status: "audio", "intro", "tts", "tts_failed", or "none".
     """
     guild_id = member.guild.id
     members = [member] if validate_presence else []
@@ -983,8 +1037,8 @@ async def play_walkon_for_user(
 
     audio_type = force_type or select_audio_type(has_custom)
 
-    # When TTS is disabled, nfl/tts types can't work — fall back to custom
-    if not TTS_FALLBACK_ENABLED and audio_type in ("nfl", "tts") and has_custom:
+    # When TTS is disabled, intro/tts types can't work — fall back to custom
+    if not TTS_FALLBACK_ENABLED and audio_type in ("intro", "tts") and has_custom:
         audio_type = "custom"
 
     if audio_type == "custom" and has_custom:
@@ -997,29 +1051,29 @@ async def play_walkon_for_user(
                 cleanup=False, loudnorm_measurements=measurements, trim=trim,
             )
             return "audio"
-        # Fall through to NFL if custom audio somehow failed
-        audio_type = "nfl"
+        # Fall through to a themed intro if custom audio somehow failed
+        audio_type = "intro"
 
-    if audio_type == "nfl":
-        nfl = get_random_nfl_theme()
-        if nfl and TTS_FALLBACK_ENABLED:
-            nfl_path, trim = nfl
+    if audio_type == "intro":
+        theme = get_random_theme()
+        if theme and TTS_FALLBACK_ENABLED:
+            bg_path, trim = theme
             # Try cached TTS first, fall back to real-time generation
             cached = get_cached_tts(member.id)
             if cached:
                 tts_path, tts_text = cached
                 cleanup_tts = False
-                logger.info("Using cached TTS for NFL: %s", tts_text)
+                logger.info("Using cached TTS for intro: %s", tts_text)
             else:
                 name = get_spoken_name(member.id, member.display_name)
                 tts_text = get_random_greeting(name)
                 tts_path = await generate_tts_audio(tts_text)
                 cleanup_tts = True
             if tts_path:
-                nfl_measurements = await analyze_loudness(nfl_path)
+                bg_measurements = await analyze_loudness(bg_path)
                 tts_measurements = await analyze_loudness(tts_path)
-                mixed = await mix_tts_with_nfl(
-                    tts_path, nfl_path, trim, nfl_measurements, tts_measurements,
+                mixed = await mix_tts_with_theme(
+                    tts_path, bg_path, trim, bg_measurements, tts_measurements,
                 )
                 if cleanup_tts:
                     _cleanup_temp_audio(tts_path)
@@ -1028,8 +1082,8 @@ async def play_walkon_for_user(
                         guild_id, members, voice_channel, mixed,
                         cleanup=True,
                     )
-                    return "nfl"
-        # Fall through to plain TTS if NFL mixing failed
+                    return "intro"
+        # Fall through to plain TTS if intro mixing failed
         audio_type = "tts"
 
     if audio_type == "tts" and TTS_FALLBACK_ENABLED:
@@ -1098,12 +1152,12 @@ async def flush_batch(guild_id: int, channel_id: int) -> None:
 
     members = [m for m, _ in valid]
 
-    # Multiple users → batched TTS (plain or NFL intro)
+    # Multiple users → batched TTS (plain or themed intro)
     if len(members) > 1:
         if TTS_FALLBACK_ENABLED:
             names = [get_spoken_name(m.id, m.display_name) for m in members]
             tts_text = get_batch_greeting(names)
-            # Weighted selection for batch: nfl or tts (no custom for groups)
+            # Weighted selection for batch: intro or tts (no custom for groups)
             batch_type = select_audio_type(has_custom=False)
             audio_path = await generate_tts_audio(tts_text)
             if not audio_path:
@@ -1112,14 +1166,14 @@ async def flush_batch(guild_id: int, channel_id: int) -> None:
                 return
 
             mixed = None
-            if batch_type == "nfl":
-                nfl = get_random_nfl_theme()
-                if nfl:
-                    nfl_path, trim = nfl
-                    nfl_measurements = await analyze_loudness(nfl_path)
+            if batch_type == "intro":
+                theme = get_random_theme()
+                if theme:
+                    bg_path, trim = theme
+                    bg_measurements = await analyze_loudness(bg_path)
                     tts_measurements = await analyze_loudness(audio_path)
-                    mixed = await mix_tts_with_nfl(
-                        audio_path, nfl_path, trim, nfl_measurements, tts_measurements,
+                    mixed = await mix_tts_with_theme(
+                        audio_path, bg_path, trim, bg_measurements, tts_measurements,
                     )
 
             if mixed:
@@ -1128,7 +1182,7 @@ async def flush_batch(guild_id: int, channel_id: int) -> None:
                     guild_id, members, voice_channel, mixed,
                     cleanup=True,
                 )
-                logger.debug("Queued NFL batch for %d users: %s", len(members), tts_text)
+                logger.debug("Queued themed intro batch for %d users: %s", len(members), tts_text)
             else:
                 queue_audio(guild_id, members, voice_channel, audio_path, cleanup=True)
                 logger.debug("Queued batched TTS for %d users: %s", len(members), tts_text)
@@ -1136,13 +1190,13 @@ async def flush_batch(guild_id: int, channel_id: int) -> None:
             logger.debug("Batch of %d users but TTS disabled, skipping", len(members))
         return
 
-    # Single user → weighted selection: custom, nfl, or tts
+    # Single user → weighted selection: custom, intro, or tts
     member = members[0]
     result = await play_walkon_for_user(member, voice_channel)
     if result == "audio":
         logger.debug("Queued custom audio for %s", member.name)
-    elif result == "nfl":
-        logger.debug("Queued NFL intro for %s", member.name)
+    elif result == "intro":
+        logger.debug("Queued themed intro for %s", member.name)
     elif result == "tts":
         logger.debug("Queued TTS for %s", member.name)
     elif result == "tts_failed":
@@ -1204,14 +1258,14 @@ async def handle_test_audio(request: web.Request) -> web.Response:
         channel: Voice channel ID (required)
         text: TTS text to speak (default: "Test audio")
         user: User ID to play their walk-on audio instead of TTS
-        nfl: If "1", force NFL intro type for user playback
+        intro: If "1", force themed intro type for user playback ("nfl" accepted as legacy alias)
     """
     try:
         channel_id = int(request.query.get("channel", "0"))
         user_id_str = request.query.get("user", "")
         user_id = int(user_id_str) if user_id_str else None
         text = request.query.get("text", "Test audio")
-        force_nfl = request.query.get("nfl", "") == "1"
+        force_intro = request.query.get("intro", "") == "1" or request.query.get("nfl", "") == "1"
     except ValueError:
         return web.json_response({"error": "Invalid channel or user ID"}, status=400)
 
@@ -1233,11 +1287,11 @@ async def handle_test_audio(request: web.Request) -> web.Response:
             return web.json_response(
                 {"error": f"User {user_id} not found in guild"}, status=404
             )
-        force_type = "nfl" if force_nfl else ""
+        force_type = "intro" if force_intro else ""
         result = await play_walkon_for_user(
             member, channel, validate_presence=False, force_type=force_type,
         )
-        if result in ("audio", "tts", "nfl"):
+        if result in ("audio", "tts", "intro"):
             pass  # Queued successfully
         elif result == "tts_failed":
             return web.json_response({"error": "Failed to generate TTS audio"}, status=500)
@@ -1275,8 +1329,15 @@ async def on_ready() -> None:
     logger.info("Audio mapping path: %s", AUDIO_MAPPING_PATH)
     logger.info("TTS fallback: %s", "enabled" if TTS_FALLBACK_ENABLED else "disabled")
     logger.info(
-        "Audio weights: custom=%.0f%% nfl=%.0f%% tts=%.0f%%",
-        AUDIO_WEIGHT_CUSTOM * 100, AUDIO_WEIGHT_NFL * 100, AUDIO_WEIGHT_TTS * 100,
+        "Audio weights: custom=%.0f%% intro=%.0f%% tts=%.0f%%",
+        AUDIO_WEIGHT_CUSTOM * 100, AUDIO_WEIGHT_INTRO * 100, AUDIO_WEIGHT_TTS * 100,
+    )
+    # Sole observability for an empty/typo'd theme pool — read active list directly,
+    # not from warmup (skips empty pools) or the pool loader (carries no season names).
+    active_seasons, theme_pool = _load_active_seasons()
+    logger.info(
+        "Theme pool: %d tracks, active seasons: %s",
+        len(theme_pool), active_seasons or "(none)",
     )
     logger.info("Batch window: %.1fs", BATCH_WINDOW_SECONDS)
     if QWEN_TTS_URL:
@@ -1567,10 +1628,10 @@ async def myaudio_command(ctx: commands.Context) -> None:
 
         if valid:
             custom_pct = int(AUDIO_WEIGHT_CUSTOM * 100)
-            nfl_pct = int(AUDIO_WEIGHT_NFL * 100)
+            intro_pct = int(AUDIO_WEIGHT_INTRO * 100)
             tts_pct = int(AUDIO_WEIGHT_TTS * 100)
             weight_note = (
-                f"_Weights: {custom_pct}% custom, {nfl_pct}% NFL intro, {tts_pct}% TTS_"
+                f"_Weights: {custom_pct}% custom, {intro_pct}% intro, {tts_pct}% TTS_"
             )
 
             if len(valid) == 1:
@@ -1599,15 +1660,24 @@ async def myaudio_command(ctx: commands.Context) -> None:
             )
 
 
+def _match_content_audio(content_dir: Path, needle: str) -> list[Path]:
+    """Find audio files under content_dir by stem — exact match wins, else substring."""
+    audio_exts = (".mp3", ".wav", ".ogg", ".flac", ".m4a")
+    files = [f for f in content_dir.rglob("*") if f.is_file() and f.suffix in audio_exts]
+    n = needle.lower()
+    return [f for f in files if f.stem.lower() == n] or [f for f in files if n in f.stem.lower()]
+
+
 @bot.command(name="testaudio")
 async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
     """Test audio playback in your current voice channel.
 
     Usage:
-        !testaudio              - Play your walk-on audio (weighted random: music/nfl/tts)
+        !testaudio              - Play your walk-on audio (weighted random: music/intro/tts)
         !testaudio @user        - Play a user's walk-on audio (weighted random)
         !testaudio music [@user] - Force play the custom audio file
-        !testaudio nfl [@user]  - Force play NFL intro (TTS + NFL background)
+        !testaudio intro [@user] - Force play themed intro (random track + greeting); "nfl" alias
+        !testaudio intro <song>  - Play a specific track + your greeting (for tuning trims)
         !testaudio tts [@user]  - Force play TTS greeting only
         !testaudio file <name>  - Play a specific audio file (trimmed if metadata exists)
         !testaudio file <name> full - Play full file (skip trim)
@@ -1630,12 +1700,16 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
         await ctx.send("❌ Must be in a regular voice channel (not a stage).")
         return
 
-    # Parse subcommand: "music", "nfl", "tts", "file", or "list" prefix
-    mode: str = ""  # "", "music", "nfl", "tts", "file", or "list"
+    # Reached past the Member + voice-channel guards, so this is a guild context.
+    guild = ctx.guild
+    assert guild is not None
+
+    # Parse subcommand: "music", "intro", "tts", "file", or "list" prefix ("nfl" aliases intro)
+    mode: str = ""  # "", "music", "intro", "tts", "file", or "list"
     stripped = arg.strip()
-    for prefix in ("music", "nfl", "tts", "file", "list"):
+    for prefix in ("music", "intro", "nfl", "tts", "file", "list"):
         if stripped.lower() == prefix or stripped.lower().startswith(prefix + " "):
-            mode = prefix
+            mode = "intro" if prefix == "nfl" else prefix
             arg = stripped[len(prefix):].strip()
             break
 
@@ -1645,7 +1719,10 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
         mention = ctx.message.mentions[0]
         if isinstance(mention, discord.Member):
             target_user = mention
-        arg = ""  # Clear arg if it was a mention
+        # Strip mention tokens, keeping any real text (e.g. a filename/song name).
+        for m in ctx.message.mentions:
+            arg = arg.replace(f"<@{m.id}>", "").replace(f"<@!{m.id}>", "")
+        arg = arg.strip()
     elif not arg or mode:
         # No text arg (or only had mode prefix) → target is author
         target_user = author
@@ -1690,13 +1767,13 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
             arg = arg.rsplit(" ", 1)[0]
         audio_dir = Path(AUDIO_MAPPING_PATH).parent.resolve()
         content_dir = audio_dir / "content"
-        audio_exts = (".mp3", ".wav", ".ogg", ".flac", ".m4a")
-        matches = [
-            f for f in content_dir.rglob("*")
-            if f.is_file() and f.suffix in audio_exts and f.stem.lower() == arg.lower()
-        ]
+        matches = _match_content_audio(content_dir, arg)
         if not matches:
             await ctx.send(f"❌ File not found: `{arg}`")
+            return
+        if len(matches) > 1:
+            options = ", ".join(sorted(f.stem for f in matches)[:10])
+            await ctx.send(f"❌ `{arg}` matches multiple files: {options}")
             return
         audio_path = matches[0]
         if not audio_path.resolve().is_relative_to(audio_dir):
@@ -1705,7 +1782,7 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
         trim = None if play_full else get_file_trim(str(audio_path))
         measurements = await analyze_loudness(str(audio_path))
         queue_audio(
-            guild_id=ctx.guild.id,  # type: ignore[union-attr]
+            guild_id=guild.id,
             members=[],
             voice_channel=voice_channel,
             audio_path=str(audio_path),
@@ -1733,7 +1810,7 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
             audio_path, trim = result
             measurements = await analyze_loudness(audio_path)
             queue_audio(
-                guild_id=ctx.guild.id,  # type: ignore[union-attr]
+                guild_id=guild.id,
                 members=[],
                 voice_channel=voice_channel,
                 audio_path=audio_path,
@@ -1744,20 +1821,64 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
             await ctx.send(f"✓ Playing audio file for {target_user.display_name}")
         else:
             await ctx.send(f"❌ No walk-on audio configured for {target_user.display_name}")
-    elif mode == "nfl":
-        # Force NFL intro (TTS + NFL background)
+    elif mode == "intro" and arg:
+        # Force a SPECIFIC song mixed with the greeting — for tuning a track's trim.
+        # (Song name only survives without a mention, so this targets the author.)
+        assert target_user is not None
+        if not TTS_FALLBACK_ENABLED:
+            await ctx.send("❌ Themed intro requires TTS to be enabled")
+            return
+        audio_dir = Path(AUDIO_MAPPING_PATH).parent.resolve()
+        matches = _match_content_audio(audio_dir / "content", arg)
+        if not matches:
+            await ctx.send(f"❌ Song not found: `{arg}`")
+            return
+        if len(matches) > 1:
+            options = ", ".join(sorted(f.stem for f in matches)[:10])
+            await ctx.send(f"❌ `{arg}` matches multiple files: {options}")
+            return
+        bg_path = matches[0]
+        trim = get_file_trim(str(bg_path)) or [0, 12]
+        # Greeting: cached if available, else generate real-time (same as the join flow).
+        cached = get_cached_tts(target_user.id)
+        if cached:
+            tts_path, _ = cached
+            cleanup_tts = False
+        else:
+            name = get_spoken_name(target_user.id, target_user.display_name)
+            tts_path = await generate_tts_audio(get_random_greeting(name))
+            cleanup_tts = True
+        if not tts_path:
+            await ctx.send("❌ Failed to generate TTS audio")
+            return
+        bg_meas = await analyze_loudness(str(bg_path))
+        tts_meas = await analyze_loudness(tts_path)
+        mixed = await mix_tts_with_theme(tts_path, str(bg_path), trim, bg_meas, tts_meas)
+        if cleanup_tts:
+            _cleanup_temp_audio(tts_path)
+        if not mixed:
+            await ctx.send("❌ Intro mixing failed")
+            return
+        queue_audio(guild.id, [], voice_channel, mixed, cleanup=True)
+        s0, s1 = int(trim[0]), int(trim[1])
+        await ctx.send(
+            f"✓ Playing intro for {target_user.display_name}: "
+            f"`{bg_path.stem}` [{s0 // 60}:{s0 % 60:02d}-{s1 // 60}:{s1 % 60:02d}]"
+        )
+    elif mode == "intro":
+        # Force themed intro with a random track from the active seasons.
         assert target_user is not None
         result = await play_walkon_for_user(
-            target_user, voice_channel, validate_presence=False, force_type="nfl",
+            target_user, voice_channel, validate_presence=False, force_type="intro",
         )
-        if result == "nfl":
-            await ctx.send(f"✓ Playing NFL intro for {target_user.display_name}")
+        if result == "intro":
+            await ctx.send(f"✓ Playing themed intro for {target_user.display_name}")
         elif result == "tts":
-            await ctx.send(f"✓ NFL mixing failed, played TTS for {target_user.display_name}")
+            await ctx.send(f"✓ Intro mixing failed, played TTS for {target_user.display_name}")
         elif result == "tts_failed":
             await ctx.send("❌ Failed to generate TTS audio")
         else:
-            await ctx.send("❌ NFL intro requires TTS to be enabled")
+            await ctx.send("❌ Themed intro requires TTS to be enabled")
     elif mode == "tts":
         # Force TTS greeting, skip audio file entirely
         assert target_user is not None
@@ -1766,7 +1887,7 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
         audio_path = await generate_tts_audio(tts_text)
         if audio_path:
             queue_audio(
-                guild_id=ctx.guild.id,  # type: ignore[union-attr]
+                guild_id=guild.id,
                 members=[],
                 voice_channel=voice_channel,
                 audio_path=audio_path,
@@ -1776,12 +1897,12 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
         else:
             await ctx.send("❌ Failed to generate TTS audio")
     elif target_user:
-        # Default behavior: weighted random (custom music, nfl intro, or tts)
+        # Default behavior: weighted random (custom music, themed intro, or tts)
         result = await play_walkon_for_user(target_user, voice_channel, validate_presence=False)
         if result == "audio":
             await ctx.send(f"✓ Playing walk-on audio for {target_user.display_name}")
-        elif result == "nfl":
-            await ctx.send(f"✓ Playing NFL intro for {target_user.display_name}")
+        elif result == "intro":
+            await ctx.send(f"✓ Playing themed intro for {target_user.display_name}")
         elif result == "tts":
             await ctx.send(f"✓ Playing TTS walk-on for {target_user.display_name}")
         elif result == "tts_failed":

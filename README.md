@@ -8,10 +8,10 @@ A Discord bot that announces when users join voice channels with customizable wa
 
 - Announces voice channel joins with embedded messages
 - Per-user custom walk-on audio via JSON mapping
-- NFL intro mixing: TTS greeting over NFL production background music via FFmpeg
+- Themed intro mixing: TTS greeting over background music via FFmpeg, organized into swappable seasons (NFL, Top Gun, …)
 - TTS cascade: Qwen3-TTS (sports-caster voice) → Kokoro → espeak
 - Pre-generated TTS cache for instant playback (Qwen3-TTS is slow on CPU)
-- Weighted random audio type selection (custom/NFL/TTS)
+- Weighted random audio type selection (custom/intro/TTS)
 - Pronunciation mapping for unpronounceable usernames
 - Two-pass loudnorm volume normalization across all audio paths
 - Batching: simultaneous joins get a combined announcement
@@ -68,7 +68,7 @@ TTS_FALLBACK_ENABLED=true
 ### 4. Set Up Audio (Optional)
 
 ```bash
-mkdir -p audio/content/walkon audio/content/nfl
+mkdir -p audio/content/walkon audio/content/nfl audio/content/top_gun
 cp audio_mapping.json.example audio/audio_mapping.json
 ```
 
@@ -81,22 +81,25 @@ Edit `audio/audio_mapping.json`:
 ```
 
 - Values are lists of filenames (relative to `audio/` dir) for random selection
-- Audio type is chosen by weighted random: custom (50%), NFL intro (30%), plain TTS (20%)
-- Users without custom audio get proportional NFL/TTS split
+- Audio type is chosen by weighted random: custom (50%), themed intro (30%), plain TTS (20%)
+- Users without custom audio get proportional intro/TTS split
 - File trim points (optional) are in `audio/file_metadata.json`
 
 Get user IDs: Right-click user in Discord → **Copy User ID**
 
-Place walk-on audio files in `audio/content/walkon/` and NFL themes in `audio/content/nfl/`.
+Place walk-on audio files in `audio/content/walkon/` and intro background tracks under `audio/content/<season>/` (e.g. `content/nfl/`, `content/top_gun/`).
 
-NFL themes are configured in `audio/nfl_themes.json`:
+Intro background music is organized into **seasons** in `audio/themes.json`. `active` lists which seasons load (their tracks are pooled); each season's `files` are its tracks. Trim is `[start_sec, end_sec]` for the ~12s bed mixed under the greeting.
 ```json
 {
-  "files": [
-    {"file": "content/nfl/ESPN Monday Night Football.mp3", "trim": [0, 12]}
-  ]
+  "active": ["nfl", "top_gun"],
+  "seasons": {
+    "nfl":     {"files": [{"file": "content/nfl/ESPN Monday Night Football.mp3", "trim": [0, 12]}]},
+    "top_gun": {"files": [{"file": "content/top_gun/Danger Zone.m4a", "trim": [0, 12]}]}
+  }
 }
 ```
+Turn a season off by removing it from `active` (its files stay on disk). If `themes.json` is absent, the bot falls back to the legacy flat `audio/nfl_themes.json`.
 
 ### 5. Set Up Pronunciations (Optional)
 
@@ -157,9 +160,9 @@ uv run python hypebot3000.py
 | `!status` | Bot status and latency |
 | `!config` | Current configuration |
 | `!myaudio` | Check your walk-on audio and weighted percentages |
-| `!testaudio [@user]` | Play walk-on audio (weighted random: custom/NFL/TTS) |
+| `!testaudio [@user]` | Play walk-on audio (weighted random: custom/intro/TTS) |
 | `!testaudio music [@user]` | Force play custom audio file |
-| `!testaudio nfl [@user]` | Force play NFL intro (TTS + NFL background) |
+| `!testaudio intro [@user]` | Force play themed intro (TTS + background music); `nfl` accepted as alias |
 | `!testaudio tts [@user]` | Force play plain TTS greeting |
 | `!testaudio file <name>` | Play a specific audio file (trimmed if metadata exists) |
 | `!testaudio file <name> full` | Play full file (skip trim) |
@@ -173,10 +176,10 @@ uv run python hypebot3000.py
 Audio type is chosen by weighted random (`AUDIO_WEIGHT_*` env vars):
 
 1. **Custom** (50%): User's mapped audio from `audio/content/walkon/`
-2. **NFL** (30%): TTS greeting mixed over NFL production background music
+2. **Intro** (30%): TTS greeting mixed over themed background music (seasons in `audio/themes.json`)
 3. **TTS** (20%): Plain TTS greeting
 
-Fallback chain within each type: custom audio → NFL intro → plain TTS → silent.
+Fallback chain within each type: custom audio → themed intro → plain TTS → silent.
 
 TTS cascade: Qwen3-TTS (sports-caster voice) → Kokoro → espeak.
 
@@ -193,7 +196,7 @@ Pre-generated TTS cache (`audio/cache/tts_cache/`) provides instant playback for
 | `TTS_FALLBACK_ENABLED` | No | `true` | Enable TTS fallback |
 | `TEXT_ANNOUNCEMENTS_ENABLED` | No | `true` | Enable text embed announcements |
 | `AUDIO_WEIGHT_CUSTOM` | No | `0.50` | Weight for custom walk-on music |
-| `AUDIO_WEIGHT_NFL` | No | `0.30` | Weight for NFL intro (TTS + background) |
+| `AUDIO_WEIGHT_INTRO` | No | `0.30` | Weight for themed intro (TTS + background); legacy `AUDIO_WEIGHT_NFL` honored as fallback |
 | `AUDIO_WEIGHT_TTS` | No | `0.20` | Weight for plain TTS greeting |
 | `BATCH_WINDOW_SECONDS` | No | `0.75` | Wait for simultaneous joins (0.1-10.0s) |
 | `QWEN_TTS_URL` | No | - | Qwen3-TTS API URL (primary TTS) |
