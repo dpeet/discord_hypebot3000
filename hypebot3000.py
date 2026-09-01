@@ -488,6 +488,37 @@ def get_spoken_name(user_id: int, display_name: str) -> str:
     return display_name
 
 
+def resolve_user_id_by_name(name: str) -> int | None:
+    """Resolve a plain-text display name to a user ID via pronunciations.json.
+
+    This is the repo's own name->ID map (its displayName fields), so it works for anyone
+    configured even when the Discord member cache is empty (the bot runs without the
+    privileged members intent). Exact displayName match wins, else a single substring hit.
+    """
+    target = name.strip().lower()
+    if not target:
+        return None
+    exact: list[str] = []
+    partial: list[str] = []
+    for uid, entry in load_pronunciations().items():
+        if not isinstance(entry, dict):
+            continue  # e.g. the "_comment" string key
+        display = str(entry.get("displayName", "")).lower()
+        if not display:
+            continue
+        if target == display:
+            exact.append(uid)
+        elif target in display or display in target:
+            partial.append(uid)
+    chosen = exact[0] if len(exact) == 1 else (partial[0] if len(partial) == 1 else None)
+    if chosen is None:
+        return None
+    try:
+        return int(chosen)
+    except ValueError:
+        return None
+
+
 def _validate_theme_entries(entries: object, audio_dir: Path) -> list[dict]:
     """Validate a season's file entries into [{file, trim}], skipping bad ones."""
     if not isinstance(entries, list):
@@ -1792,12 +1823,23 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
         arg = song_part.strip()
         name_part = name_part.strip()
         if name_part:
-            name_lower = name_part.lower()
-            target_user = next(
-                (m for m in guild.members
-                 if name_lower in (m.display_name.lower(), m.name.lower())),
-                None,
-            )
+            # Resolve via the repo's pronunciations.json name->ID map first (authoritative
+            # and cache-independent), then fetch the real Member by ID — fetch_member hits
+            # the API so it works without the members intent / an empty member cache.
+            uid = resolve_user_id_by_name(name_part)
+            if uid is not None:
+                target_user = guild.get_member(uid)
+                if target_user is None:
+                    with contextlib.suppress(discord.HTTPException):
+                        target_user = await guild.fetch_member(uid)
+            if target_user is None:
+                # Not in the repo map — last resort: search whatever's in the member cache.
+                name_lower = name_part.lower()
+                target_user = next(
+                    (m for m in guild.members
+                     if name_lower in (m.display_name.lower(), m.name.lower())),
+                    None,
+                )
         if target_user is None:
             target_user = author
     elif not arg or mode:
