@@ -17,7 +17,6 @@ uv run python hypebot3000.py         # Run locally (needs .env sourced)
 uvx ruff check                       # Fast linting
 uvx ruff check --fix                 # Auto-fix
 uvx ty check                         # Type checking
-uvx sloppylint --ignore '.venv/**'   # AI slop detector (skip venv)
 
 # Docker (production)
 docker compose up -d --build         # Build and start
