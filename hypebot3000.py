@@ -16,7 +16,7 @@ from typing import cast
 
 import discord
 from aiohttp import web
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 # Configure logging
 logging.basicConfig(
@@ -88,12 +88,25 @@ AUDIO_WEIGHT_CUSTOM = _get_float_env("AUDIO_WEIGHT_CUSTOM", 0.50)
 AUDIO_WEIGHT_INTRO = _get_float_env("AUDIO_WEIGHT_INTRO", _get_float_env("AUDIO_WEIGHT_NFL", 0.30))
 AUDIO_WEIGHT_TTS = _get_float_env("AUDIO_WEIGHT_TTS", 0.20)
 
+# Healthchecks.io dead-man's-switch for Discord gateway liveness. The bot pings this URL
+# only while it is actually hearing the gateway; sustained silence (a gateway outage like
+# the 503 reconnect storm on 2026-08-31) stops the pings and lets Healthchecks alert.
+# Opt-in: unset URL disables the loop entirely, so absence of the var breaks nothing.
+HEALTHCHECK_URL = os.getenv("HEALTHCHECK_URL", "")
+# Heartbeat ACKs arrive ~every 41s; >120s of gateway silence (≈3 missed) means we're deaf.
+HEALTHCHECK_STALE_SECONDS = 120.0
+
 # Bot setup with necessary intents
 intents = discord.Intents.default()
 intents.message_content = True
 intents.voice_states = True
 
-bot = commands.Bot(command_prefix="!", intents=intents)
+# enable_debug_events surfaces on_socket_raw_receive — our gateway-liveness heartbeat tap.
+bot = commands.Bot(command_prefix="!", intents=intents, enable_debug_events=True)
+
+# Monotonic timestamp of the last raw gateway message (heartbeat ACK or dispatch event).
+# None until the first message; the healthcheck loop treats None/stale as "not connected".
+_last_gateway_recv: float | None = None
 
 # Track who's already announced per guild to avoid spam
 announced_users: dict[int, set[int]] = defaultdict(set)
@@ -1321,6 +1334,43 @@ async def start_http_server() -> None:
 
 
 @bot.event
+async def on_socket_raw_receive(msg: str) -> None:
+    """Stamp gateway liveness on every raw message (incl. heartbeat ACKs).
+
+    This is the healthcheck's dead-man's-switch signal: it stops firing the instant the
+    gateway websocket drops, which a higher-level event like on_ready cannot detect during
+    a reconnect storm (on_ready stays "ready" between failed attempts).
+    """
+    global _last_gateway_recv
+    _last_gateway_recv = asyncio.get_running_loop().time()
+
+
+@tasks.loop(seconds=60)
+async def _healthcheck_ping() -> None:
+    """Ping Healthchecks only while the gateway is live; silence trips the alert.
+
+    Gated on recent gateway traffic rather than a bare timer: the asyncio loop keeps
+    running during a gateway reconnect storm, so an ungated ping would keep reporting
+    healthy right through an outage and mask it (exactly the 2026-08-31 failure).
+    """
+    import aiohttp
+
+    if bot.is_closed():
+        return
+    last = _last_gateway_recv
+    if last is None or (asyncio.get_running_loop().time() - last) > HEALTHCHECK_STALE_SECONDS:
+        return  # gateway silent → skip the ping so the dead-man's-switch fires
+    try:
+        async with aiohttp.ClientSession() as session, session.get(
+            HEALTHCHECK_URL, timeout=aiohttp.ClientTimeout(total=10)
+        ) as response:
+            if response.status >= 400:
+                logger.warning("Healthcheck ping returned status %s", response.status)
+    except (aiohttp.ClientError, TimeoutError) as e:
+        logger.warning("Healthcheck ping failed: %s", e)
+
+
+@bot.event
 async def on_ready() -> None:
     """Called when the bot successfully connects to Discord."""
     logger.info("Bot logged in as %s", bot.user)
@@ -1367,6 +1417,16 @@ async def on_ready() -> None:
 
     # Start HTTP server for test endpoints
     await start_http_server()
+
+    # Start the gateway-liveness healthcheck loop (opt-in via HEALTHCHECK_URL).
+    # on_ready can fire more than once (post-reconnect), so guard against double-start.
+    if HEALTHCHECK_URL and not _healthcheck_ping.is_running():
+        _healthcheck_ping.start()
+        logger.info(
+            "Healthcheck ping loop started (period 60s, stale >%.0fs)", HEALTHCHECK_STALE_SECONDS
+        )
+    elif not HEALTHCHECK_URL:
+        logger.info("Healthcheck ping disabled (HEALTHCHECK_URL unset)")
 
 
 @bot.event
