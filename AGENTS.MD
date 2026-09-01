@@ -39,6 +39,9 @@ Single-file bot (`hypebot3000.py`) + CLI test tool (`test_audio.py`). Core flows
 7a. **Volume Normalization**: All audio normalized to `-26 LUFS` via `_loudnorm_filter()` helper (`_LOUDNORM_TARGET` constant). Two-pass (measured) for static files pre-analyzed at startup via `_warmup_loudnorm_cache()`; single-pass (estimated) for realtime-generated TTS. Themed intro mixes have both streams independently normalized before `amix(normalize=0)`, plus a final loudnorm pass at playback for consistent integrated loudness
 8. **Pronunciation Mapping** (`get_spoken_name`): Maps unpronounceable Discord usernames to speakable text for TTS
 9. **HTTP Test Endpoint** (`handle_test_audio` on port 8765): Localhost-only endpoint for `test_audio.py` CLI
+10. **Gateway Liveness Healthcheck** (`on_socket_raw_receive` → `_healthcheck_ping`): Dead-man's-switch to `HEALTHCHECK_URL`. `enable_debug_events=True` surfaces `on_socket_raw_receive`, which stamps `_last_gateway_recv` on every raw gateway message (heartbeat ACKs included, ~every 41s). A `tasks.loop` pings only when that marker is <120s old — so a gateway outage (e.g. the 2026-08-31 503 reconnect storm that silently dropped announcements) stops the pings and lets Healthchecks alert. Ungated pinging would mask the outage because the asyncio loop keeps running through a reconnect storm
+
+The bot runs on `Intents.default()` + `message_content` + `voice_states` — **no privileged `members` intent**, so `guild.members` / the member cache is largely empty. To resolve a user by name (e.g. a plain-text `@name` in `!testaudio`), use `resolve_user_id_by_name()` (reads `pronunciations.json` displayNames) then `guild.fetch_member(id)` (API, cache-independent) — NOT `guild.get_member_named()` / a `guild.members` scan, which silently miss uncached users. `ctx.message.mentions` still resolves real `<@id>` mentions from the message payload without the intent.
 
 Key state: `announced_users: dict[int, set[int]]` tracks announced users per guild to prevent spam (cleared on leave).
 
@@ -48,6 +51,7 @@ All via environment variables (see `.env.example`):
 - `DISCORD_TOKEN`, `ANNOUNCEMENT_CHANNEL_ID` (required)
 - `AUDIO_WEIGHT_CUSTOM`, `AUDIO_WEIGHT_INTRO`, `AUDIO_WEIGHT_TTS` for weighted random audio type selection (defaults: 0.50, 0.30, 0.20); legacy `AUDIO_WEIGHT_NFL` still honored as a fallback for the intro weight
 - `BATCH_WINDOW_SECONDS` (default 0.75) — how long to wait for simultaneous joins before announcing (0.1-10.0)
+- `HEALTHCHECK_URL` (optional) — Healthchecks.io ping URL for the gateway dead-man's-switch; unset disables the loop. Registered in the homelab's monitoring config
 - `QWEN_TTS_URL`, `QWEN_TTS_VOICE`, `QWEN_TTS_MODEL` for primary TTS (Qwen3-TTS with sports-caster voice)
 - `TTS_API_URL`, `TTS_API_VOICE`, `TTS_API_MODEL` for fallback TTS (Kokoro)
 - TTS cascade: Qwen3-TTS → Kokoro → espeak
