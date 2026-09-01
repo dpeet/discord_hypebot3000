@@ -1737,7 +1737,7 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
         !testaudio @user        - Play a user's walk-on audio (weighted random)
         !testaudio music [@user] - Force play the custom audio file
         !testaudio intro [@user] - Force play themed intro (random track + greeting); "nfl" alias
-        !testaudio intro <song>  - Play a specific track + your greeting (for tuning trims)
+        !testaudio intro <song> [@user] - Play a specific track + a greeting (for tuning trims)
         !testaudio tts [@user]  - Force play TTS greeting only
         !testaudio file <name>  - Play a specific audio file (trimmed if metadata exists)
         !testaudio file <name> full - Play full file (skip trim)
@@ -1783,6 +1783,23 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
         for m in ctx.message.mentions:
             arg = arg.replace(f"<@{m.id}>", "").replace(f"<@!{m.id}>", "")
         arg = arg.strip()
+    elif mode and "@" in arg:
+        # Plain-text "@name" (Discord didn't resolve it to a real <@id> mention, e.g. the
+        # autocomplete wasn't picked) would otherwise be swallowed into the song/file arg
+        # and break the match. Split it off; best-effort resolve to a member by name, else
+        # fall back to the author's greeting (fine for trim-tuning a specific track).
+        song_part, _, name_part = arg.partition("@")
+        arg = song_part.strip()
+        name_part = name_part.strip()
+        if name_part:
+            name_lower = name_part.lower()
+            target_user = next(
+                (m for m in guild.members
+                 if name_lower in (m.display_name.lower(), m.name.lower())),
+                None,
+            )
+        if target_user is None:
+            target_user = author
     elif not arg or mode:
         # No text arg (or only had mode prefix) → target is author
         target_user = author
@@ -1883,7 +1900,7 @@ async def testaudio_command(ctx: commands.Context, *, arg: str = "") -> None:
             await ctx.send(f"❌ No walk-on audio configured for {target_user.display_name}")
     elif mode == "intro" and arg:
         # Force a SPECIFIC song mixed with the greeting — for tuning a track's trim.
-        # (Song name only survives without a mention, so this targets the author.)
+        # target_user is the mentioned user (real or plain-text @name) or the author.
         assert target_user is not None
         if not TTS_FALLBACK_ENABLED:
             await ctx.send("❌ Themed intro requires TTS to be enabled")
