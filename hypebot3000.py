@@ -474,8 +474,8 @@ def get_file_trim(file_path: str) -> list[float] | None:
     return trim
 
 
-def load_pronunciations() -> dict[str, str]:
-    """Load user ID -> pronunciation text mapping from JSON file."""
+def load_pronunciations() -> dict[str, dict[str, str]]:
+    """Load user ID -> {displayName, pronunciation} mapping from JSON file."""
     return _load_json_mapping(Path(AUDIO_MAPPING_PATH).parent / "pronunciations.json")
 
 
@@ -727,7 +727,7 @@ async def mix_tts_with_theme(
             logger.error("FFmpeg mix failed: %s", stderr.decode(errors="replace"))
             Path(out_path).unlink(missing_ok=True)  # noqa: ASYNC240
             return None
-        logger.info("Mixed TTS + theme audio: %s", out_path)
+        logger.info("Mixed TTS + theme audio: %s (theme: %s)", out_path, Path(bg_path).name)
         return out_path
     except TimeoutError:
         logger.error("FFmpeg mix timed out")
