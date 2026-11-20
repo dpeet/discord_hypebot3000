@@ -80,6 +80,7 @@ uv run python generate_tts_cache.py --url http://localhost:8880 --model kokoro -
 ## Dependencies
 
 - Runtime: discord.py[voice], davey (DAVE E2EE), requests (for TTS API)
+- discord.py is sourced from a tarball of unmerged PR Rapptz/discord.py#10548 (`[tool.uv.sources]` in `pyproject.toml`), because released 2.7.1 plays silence with davey 0.2. Unpin plan: `docs/todo/unpin-discordpy-davey-pr.md`
 - System: ffmpeg (audio playback), espeak (TTS fallback)
 
 ## Docs

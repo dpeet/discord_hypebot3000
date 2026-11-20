@@ -10,6 +10,14 @@ dependencies = [
     "requests>=2.34.2",
 ]
 
+[tool.uv.sources]
+# discord.py 2.7.1 (latest release) plays silence with davey>=0.2 because it never calls
+# prepare_transition/execute_transition (Rapptz/discord.py#10549). This tarball is the head of
+# the fix PR Rapptz/discord.py#10548 (by davey's author). Unpin trigger: once a discord.py release
+# includes #10548, delete this block and raise the floor to that release. A tarball (not git)
+# because the slim Docker image has no git binary.
+discord-py = { url = "https://github.com/Rapptz/discord.py/archive/283cafbd45f967fad61fbd14580dca1302122f34.tar.gz" }
+
 [dependency-groups]
 dev = [
     "ruff>=0.15.13",
