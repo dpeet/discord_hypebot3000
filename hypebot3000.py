@@ -145,6 +145,13 @@ music_player: SendspinMusicPlayer | None = (
     else None
 )
 music_guild_id: int | None = None
+_music_restart_task: asyncio.Task | None = None
+# discord.py's AudioPlayer ends for good when voice stays down past the voice client's timeout
+# or a frame send raises, while the connection itself keeps retrying. Wait this long for voice
+# to come back and re-attach the mixer; past it, the bot is treated as gone and music stops.
+MUSIC_RESTART_WINDOW_SECONDS = 120.0
+# Also the minimum gap between restarts, so a source that errors on every frame can't spin.
+MUSIC_RESTART_POLL_SECONDS = 2.0
 _app_commands_synced = False
 
 # Pre-connect tasks - key: guild_id -> Task that resolves to VoiceClient
@@ -1552,14 +1559,6 @@ async def on_voice_state_update(
     after: discord.VoiceState,
 ) -> None:
     """Handle voice state changes - announce when users join voice channels."""
-    # Bot was disconnected from voice (kicked, or channel deleted) while music was on.
-    if (
-        bot.user is not None and member.id == bot.user.id and after.channel is None
-        and music_guild_id == member.guild.id
-    ):
-        await stop_music(member.guild)
-        return
-
     # Check if member actually joined a channel (not just muted/deafened)
     if before.channel is None and after.channel is not None:
         await handle_voice_join(member, after)
@@ -1681,6 +1680,8 @@ async def sync_app_commands(guild: discord.Guild) -> None:
 async def stop_music(guild: discord.Guild) -> None:
     """Drop the Sendspin player (MA then shows it unavailable) and leave voice."""
     global music_guild_id
+    # Cleared first: the vc.stop() below fires _on_music_player_end, which must not restart.
+    music_guild_id = None
     if music_player is not None:
         await music_player.stop()
     vc = get_voice_client(guild)
@@ -1689,13 +1690,52 @@ async def stop_music(guild: discord.Guild) -> None:
             vc.stop()
         if vc.is_connected():
             await vc.disconnect(force=False)
-    music_guild_id = None
+    if music_player is not None:
+        # Releases a walk-on handed to the mixer after its AudioPlayer had already died.
+        music_player.mixer.cleanup()
     logger.info("Music stopped in %s", guild.name)
 
 
-def _log_music_stop(error: Exception | None) -> None:
+def _on_music_player_end(error: Exception | None) -> None:
+    """AudioPlayer `after` hook (player thread): restart music unless stop_music ended it."""
     if error:
         logger.error("Music playback stopped with error: %s", error)
+    bot.loop.call_soon_threadsafe(_schedule_music_restart)
+
+
+def _schedule_music_restart() -> None:
+    global _music_restart_task
+    if music_guild_id is None:
+        return
+    if _music_restart_task is None or _music_restart_task.done():
+        _music_restart_task = asyncio.create_task(_restart_music(music_guild_id))
+
+
+async def _restart_music(guild_id: int) -> None:
+    """Re-attach the mixer once voice is connected again; see MUSIC_RESTART_WINDOW_SECONDS."""
+    guild = bot.get_guild(guild_id)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + MUSIC_RESTART_WINDOW_SECONDS
+    while loop.time() < deadline:
+        await asyncio.sleep(MUSIC_RESTART_POLL_SECONDS)
+        if music_player is None or guild is None or music_guild_id != guild_id:
+            return
+        vc = get_voice_client(guild)
+        if vc is None or not vc.is_connected():
+            continue
+        vc.stop()  # drops the dead AudioPlayer, which still reports is_playing()
+        try:
+            vc.play(music_player.mixer, after=_on_music_player_end)
+        except discord.ClientException as e:
+            logger.warning("Music restart failed, retrying: %s", e)
+            continue
+        logger.warning("Music audio player ended unexpectedly; restarted it")
+        return
+    if guild is not None and music_guild_id == guild_id:
+        logger.warning(
+            "Voice not back within %.0fs; stopping music", MUSIC_RESTART_WINDOW_SECONDS,
+        )
+        await stop_music(guild)
 
 
 music_commands = app_commands.Group(
@@ -1723,21 +1763,39 @@ async def music_join(interaction: discord.Interaction) -> None:
             "Music is already playing in another server.", ephemeral=True,
         )
         return
+    vc = get_voice_client(guild)
+    if vc is not None and vc.is_playing() and vc.source is not music_player.mixer:
+        await interaction.response.send_message(
+            "A walk-on is playing; try again in a few seconds.", ephemeral=True,
+        )
+        return
     channel = voice.channel
     # Connecting to voice can take a few seconds, past the 3s interaction deadline.
     await interaction.response.defer(ephemeral=True)
 
-    vc = get_voice_client(guild)
-    if vc is None or not vc.is_connected():
-        vc = await channel.connect()
-    elif vc.channel != channel:
-        await vc.move_to(channel)
-    if vc.source is not music_player.mixer:
-        if vc.is_playing():
-            await interaction.followup.send("A walk-on is playing; try again in a few seconds.")
-            return
-        vc.play(music_player.mixer, after=_log_music_stop)
-    music_guild_id = guild.id
+    was_on = music_guild_id == guild.id
+    music_guild_id = guild.id  # claimed before the awaits, so another guild's join is refused
+    try:
+        # A walk-on pre-connect may be mid-handshake; connecting again would raise.
+        pending = _voice_connect_tasks.pop(guild.id, None)
+        if pending is not None:
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await pending
+        vc = get_voice_client(guild)
+        if vc is None or not vc.is_connected():
+            vc = await channel.connect()
+        elif vc.channel != channel:
+            await vc.move_to(channel)
+        if not vc.is_connected():  # discord.py can return from connect() unconnected
+            raise discord.ClientException("voice connection did not complete")
+        if vc.source is not music_player.mixer:
+            vc.play(music_player.mixer, after=_on_music_player_end)
+    except (discord.ClientException, TimeoutError) as e:
+        if not was_on:
+            music_guild_id = None
+        logger.warning("/music join failed in %s: %s", guild.name, e)
+        await interaction.followup.send(f"Couldn't start music: {e}")
+        return
     music_player.start()
     await interaction.followup.send(
         f"🎵 Music on in {channel.mention}. In Music Assistant or Home Assistant, play to the "

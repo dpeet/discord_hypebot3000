@@ -509,7 +509,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.13.5" },
-    { name = "aiosendspin", specifier = ">=10.2.1,<11" },
+    { name = "aiosendspin", specifier = ">=10.3.0,<11" },
     { name = "davey", specifier = ">=0.1.5" },
     { name = "discord-py", extras = ["voice"], url = "https://github.com/Rapptz/discord.py/archive/283cafbd45f967fad61fbd14580dca1302122f34.tar.gz" },
     { name = "requests", specifier = ">=2.34.2" },

@@ -18,7 +18,7 @@ import audioop
 import discord
 from aiohttp import ClientSession
 from aiosendspin.client import SendspinClient
-from aiosendspin.models.core import ServerCommandPayload, ServerStatePayload, StreamStartMessage
+from aiosendspin.models.core import ServerCommandPayload, StreamStartMessage
 from aiosendspin.models.player import ClientHelloPlayerSupport, SupportedAudioFormat
 from aiosendspin.models.types import AudioCodec, PlayerCommand, Roles
 from aiosendspin.noise.keys import PSK_SIZE, Identity, b64url_decode, psk_id_for
@@ -171,7 +171,6 @@ class SendspinMusicPlayer:
         self.buffer = PcmBuffer()
         self.mixer = MusicMixer(self.buffer, duck_gain)
         self.mixer.set_music_gain(volume_to_gain(self.volume, self.muted))
-        self.now_playing: str | None = None
         self._format_ok = False
         self._task: asyncio.Task | None = None
         self._side_tasks: set[asyncio.Task] = set()
@@ -191,7 +190,6 @@ class SendspinMusicPlayer:
             await asyncio.gather(self._task, return_exceptions=True)
             self._task = None
         self.buffer.clear()
-        self.now_playing = None
 
     async def _load_credentials(self) -> tuple[Identity, FileClientPairingStore]:
         """Load (or create) the persistent identity, and log a pairing token if MA hasn't paired."""
@@ -219,13 +217,22 @@ class SendspinMusicPlayer:
         return identity, store
 
     async def _run(self) -> None:
+        try:
+            await self._run_connection_loop()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Otherwise the task dies silently and MA never sees the player.
+            logger.exception("Sendspin player %r stopped; run /music join to retry", self.name)
+
+    async def _run_connection_loop(self) -> None:
         identity, store = await self._load_credentials()
         async with ClientSession() as session:
             while True:
                 client = SendspinClient(
                     identity,
                     self.name,
-                    [Roles.PLAYER, Roles.METADATA],
+                    [Roles.PLAYER],
                     pairing_store=store,
                     session=session,
                     player_support=ClientHelloPlayerSupport(
@@ -250,7 +257,6 @@ class SendspinMusicPlayer:
                 client.add_stream_clear_listener(lambda _roles: self.buffer.clear())
                 client.add_audio_chunk_listener(self._on_chunk)
                 client.add_server_command_listener(functools.partial(self._on_command, client))
-                client.add_metadata_listener(self._on_metadata)
                 try:
                     await client.connect(self.url)
                     logger.info("Sendspin player %r connected to %s", self.name, self.url)
@@ -301,10 +307,3 @@ class SendspinMusicPlayer:
         )
         self._side_tasks.add(task)
         task.add_done_callback(self._side_tasks.discard)
-
-    def _on_metadata(self, state: ServerStatePayload | None) -> None:
-        # metadata may also be an UndefinedField sentinel, hence getattr below.
-        metadata = state.metadata if state is not None else None
-        title = getattr(metadata, "title", None)
-        artist = getattr(metadata, "artist", None)
-        self.now_playing = f"{title} — {artist}" if title and artist else title
