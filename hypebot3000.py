@@ -934,7 +934,11 @@ def get_voice_client(guild: discord.Guild) -> discord.VoiceClient | None:
 
 
 def get_music_mixer(guild: discord.Guild) -> MusicMixer | None:
-    """Return the music mixer if background music is playing in this guild's voice client."""
+    """Return the mixer if music is audible in this guild now (claimed, connected, attached).
+
+    Restart and stop paths check `vc.source` directly, because they must also see a voice
+    client that is down.
+    """
     if music_player is None or music_guild_id != guild.id:
         return None
     vc = get_voice_client(guild)

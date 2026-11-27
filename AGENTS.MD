@@ -82,7 +82,7 @@ uv run python generate_tts_cache.py --url http://localhost:8880 --model kokoro -
 ## Dependencies
 
 - Runtime: discord.py[voice], davey (DAVE E2EE), requests (for TTS API), aiosendspin (Music Assistant player); `audioop` comes from discord.py's `audioop-lts` dependency
-- aiosendspin is capped `<11` because an 11.0.0 client rejects the group ids that MA 2.10.13's bundled 10.2.1 server sends (11.x validates them as 43-char base64url; the server sends UUIDs). Unpin plan: `docs/todo/unpin-aiosendspin-11.md`
+- aiosendspin is capped `<11` because an 11.x client is incompatible with MA 2.10.13's bundled 10.2.1 server (reason in the `pyproject.toml` comment). Unpin plan: `docs/todo/unpin-aiosendspin-11.md`
 - External service: Music Assistant with the Sendspin provider enabled (port 8927), for `/music` only
 - discord.py is sourced from a tarball of unmerged PR Rapptz/discord.py#10548 (`[tool.uv.sources]` in `pyproject.toml`), because released 2.7.1 plays silence with davey 0.2. Unpin plan: `docs/todo/unpin-discordpy-davey-pr.md`
 - System: ffmpeg (audio playback), espeak (TTS fallback)
