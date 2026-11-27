@@ -15,8 +15,8 @@ from unittest.mock import AsyncMock
 import discord
 import pytest
 
-from music import MusicMixer, MusicSession, volume_to_gain
-from tests.fakes import FakeVoiceClient, make_channel, make_guild
+from music import MusicMixer, MusicSession, SendspinMusicPlayer
+from tests.fakes import FakeVoiceClient, LateAfterMode, make_channel, make_guild, wait_until
 
 # Set unconditionally before any test or fixture imports hypebot3000.
 _MUSIC_DATA_DIR = tempfile.mkdtemp(prefix="hypebot-music-test-")
@@ -64,6 +64,7 @@ class MusicController:
         self.player_stop = player_stop
         self._guilds: dict[int, discord.Guild] = {}
         self._vcs: list[FakeVoiceClient] = []
+        self._idle_tasks: list[asyncio.Task[Any]] = []
 
         def _get_guild(guild_id: int) -> discord.Guild | None:
             return self._guilds.get(guild_id)
@@ -108,6 +109,8 @@ class MusicController:
         ch = make_channel(channel_id, target_guild, name=name)
 
         async def _default_connect(*_args: object, **_kwargs: object) -> FakeVoiceClient:
+            if self.voice_client(target_guild) is not None:
+                raise discord.ClientException("Already connected to a voice channel.")
             return self.register_vc(target_guild, ch, connected=True)
 
         cast("Any", ch).connect = AsyncMock(
@@ -131,6 +134,7 @@ class MusicController:
         channel: discord.VoiceChannel | None = None,
         *,
         connected: bool = True,
+        late_after_mode: LateAfterMode = "deferred",
     ) -> FakeVoiceClient:
         """Create and register a `FakeVoiceClient` in discord.py's own voice registry."""
         vc = FakeVoiceClient(
@@ -138,6 +142,7 @@ class MusicController:
             channel if channel is not None else self.channel(guild=guild),
             connected=connected,
             remove_from_registry=self._hb.bot._connection._remove_voice_client,
+            late_after_mode=late_after_mode,
         )
         self._hb.bot._connection._add_voice_client(
             guild.id,
@@ -210,6 +215,19 @@ class MusicController:
                     await asyncio.shield(task)
             await self.flush()
 
+    async def wait_idle_disconnect(
+        self,
+        *,
+        count: int = 1,
+        timeout: float = 2.0,  # noqa: ASYNC109
+    ) -> None:
+        """Wait until the `count`-th `idle_disconnect` task spawned on this loop completes."""
+        await wait_until(lambda: len(self._idle_tasks) >= count, timeout=timeout)
+        task = self._idle_tasks[count - 1]
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        await self.flush()
+
     async def _cleanup_in_loop(self) -> None:
         await self.flush()
         sessions = list(self._sessions)
@@ -222,6 +240,12 @@ class MusicController:
                 with contextlib.suppress(asyncio.CancelledError):
                     await asyncio.wait_for(task, 2)
             sess._restart_task = None
+        for idle_task in list(self._idle_tasks):
+            if not idle_task.done():
+                idle_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await asyncio.wait_for(idle_task, 2)
+        self._idle_tasks.clear()
         for task_map in (
             self._hb.queue_consumers,
             self._hb.batch_timers,
@@ -246,6 +270,20 @@ class MusicController:
 
         async def _driver() -> _T:
             loop = asyncio.get_running_loop()
+            self._idle_tasks.clear()
+
+            def _task_factory(
+                target_loop: asyncio.AbstractEventLoop,
+                task_coro: Any,
+                **kwargs: Any,
+            ) -> asyncio.Task[Any]:
+                task: asyncio.Task[Any] = asyncio.Task(task_coro, loop=target_loop, **kwargs)
+                code = getattr(task_coro, "cr_code", None)
+                if code is not None and code.co_name == "idle_disconnect":
+                    self._idle_tasks.append(task)
+                return task
+
+            loop.set_task_factory(_task_factory)
             _patch(self._monkeypatch, self._hb.bot, "loop", loop)
             _patch(self._monkeypatch, self._session, "lock", asyncio.Lock())
             try:
@@ -261,8 +299,13 @@ def music_ctl(monkeypatch: pytest.MonkeyPatch) -> Iterator[MusicController]:
     """Reset all music lifecycle state and patch player/timing seams for one test."""
     import hypebot3000 as hb
 
-    player = hb.music.player
-    assert player is not None, "MUSIC_SENDSPIN_URL must enable music player in tests"
+    player = SendspinMusicPlayer(
+        hb.MUSIC_SENDSPIN_URL,
+        hb.MUSIC_PLAYER_NAME,
+        hb.MUSIC_DATA_DIR,
+        hb.MUSIC_DEFAULT_VOLUME,
+        hb.MUSIC_DUCK_GAIN,
+    )
 
     async def _yield() -> None:
         await asyncio.sleep(0)
@@ -284,10 +327,6 @@ def music_ctl(monkeypatch: pytest.MonkeyPatch) -> Iterator[MusicController]:
     hb.queue_consumers.clear()
     hb._voice_connect_tasks.clear()
     hb.announced_users.clear()
-    player.mixer.release_overlay()
-    player.buffer.clear()
-    player.muted = False
-    player.mixer.set_music_gain(volume_to_gain(player.volume, False))
 
     ctl = MusicController(hb, monkeypatch, session, player_start, player_stop)
     ctl.set_timing(poll=_TEST_RESTART_POLL_SECONDS, window=_TEST_RESTART_WINDOW_SECONDS)

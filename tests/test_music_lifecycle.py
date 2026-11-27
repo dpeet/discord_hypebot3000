@@ -12,7 +12,7 @@ import pytest
 
 from music import FRAME_BYTES, PREBUFFER_BYTES, SAMPLE_WIDTH, SILENCE
 from tests.conftest import MusicController
-from tests.fakes import FakeAudioSource, wait_until
+from tests.fakes import FakeAudioSource, LateAfterMode, wait_until
 
 # =============================================================================
 # Phase 2.1: Restart lifecycle
@@ -49,20 +49,23 @@ def test_player_death_restarts_once_voice_is_connected(
         music_ctl.run(scenario())
 
 
+@pytest.mark.parametrize("late_after_mode", ["deferred", "immediate"])
 def test_stale_after_callback_does_not_restart_current_player(
     music_ctl: MusicController,
     caplog: pytest.LogCaptureFixture,
+    late_after_mode: LateAfterMode,
 ) -> None:
     music_ctl.set_timing(poll=0.05, window=0.5)
 
     async def scenario() -> None:
         guild = music_ctl.guild()
-        vc = music_ctl.register_vc(guild, connected=True)
+        vc = music_ctl.register_vc(guild, connected=True, late_after_mode=late_after_mode)
         music_ctl.claim(guild)
         music_ctl.play(vc)
 
-        # Stopping the live player schedules its after(None) late from a worker thread;
-        # attaching a new player first bumps the generation so the late callback is ignored.
+        # Stopping the live player fires its after(None) from a worker thread (either
+        # immediately before stop() returns or deferred onto the next loop turn);
+        # attaching a new player bumps the generation so the stale callback is ignored.
         vc.stop()
         music_ctl.play(vc)
         assert vc.play_count == 2
@@ -147,6 +150,99 @@ def test_same_generation_reported_twice_restarts_once(
         assert vc.stop_count == 1
         assert music_ctl.music_on(guild)
         assert caplog.text.count("restarted it") == 1
+
+    with caplog.at_level(logging.INFO):
+        music_ctl.run(scenario())
+
+
+def test_new_generation_death_restarts_while_old_generation_restart_is_polling(
+    music_ctl: MusicController,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    music_ctl.set_timing(poll=0.05, window=2.0)
+
+    async def scenario() -> None:
+        guild = music_ctl.guild()
+        vc1 = music_ctl.register_vc(guild, connected=True)
+        music_ctl.claim(guild)
+        music_ctl.play(vc1)
+
+        # Generation-N restart task starts polling while voice is down.
+        vc1.connected = False
+        vc1.player_dies(ended=False)
+        await wait_until(lambda: vc1.is_connected_calls >= 1)
+
+        # Before the old task wakes and exits, a new player (N+1) attaches and dies.
+        # Dedup must check generation so the N+1 death is still restarted.
+        vc2 = music_ctl.register_vc(guild, connected=True)
+        music_ctl.play(vc2)
+        assert music_ctl.restart_active()
+        vc2.player_dies(ended=True)
+
+        await music_ctl.drain_restart()
+
+        assert vc2.play_count == 2
+        assert vc2.stop_count == 1
+        assert vc2.source is music_ctl.mixer
+        assert music_ctl.music_on(guild)
+        assert music_ctl.player_stop.await_count == 0
+        assert "restarted it" in caplog.text
+
+    with caplog.at_level(logging.INFO):
+        music_ctl.run(scenario())
+
+
+def test_restart_poll_interval_bounds_is_connected_checks(
+    music_ctl: MusicController,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    poll = 0.025
+    window = 0.15
+    music_ctl.set_timing(poll=poll, window=window)
+
+    async def scenario() -> None:
+        guild = music_ctl.guild()
+        vc = music_ctl.register_vc(guild, connected=True)
+        music_ctl.claim(guild)
+        music_ctl.play(vc)
+
+        vc.connected = False
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        vc.player_dies(ended=False)
+        await wait_until(lambda: not music_ctl.music_on(guild))
+        await music_ctl.drain_restart()
+        elapsed = loop.time() - started
+
+        elapsed_polls = max(1, int(elapsed / poll))
+        assert vc.is_connected_calls >= 2
+        assert vc.is_connected_calls <= 2 * elapsed_polls + 2
+        assert vc.disconnect_calls == [True]
+
+    with caplog.at_level(logging.INFO):
+        music_ctl.run(scenario())
+
+
+def test_player_death_with_error_logs_error_and_restarts(
+    music_ctl: MusicController,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def scenario() -> None:
+        guild = music_ctl.guild()
+        vc = music_ctl.register_vc(guild, connected=True)
+        music_ctl.claim(guild)
+        music_ctl.play(vc)
+
+        vc.player_dies(RuntimeError("opus encoder failed"), ended=True)
+        await wait_until(lambda: vc.play_count == 2)
+
+        assert vc.source is music_ctl.mixer
+        assert music_ctl.music_on(guild)
+        assert "Music playback stopped with error: opus encoder failed" in caplog.text
+        assert any(
+            rec.levelno == logging.ERROR and "Music playback stopped with error" in rec.message
+            for rec in caplog.records
+        )
 
     with caplog.at_level(logging.INFO):
         music_ctl.run(scenario())
@@ -485,20 +581,23 @@ def test_stop_cancels_pending_restart(
         music_ctl.run(scenario())
 
 
+@pytest.mark.parametrize("late_after_mode", ["deferred", "immediate"])
 def test_stop_late_after_does_not_restart_or_interfere_with_new_claim(
     music_ctl: MusicController,
     caplog: pytest.LogCaptureFixture,
+    late_after_mode: LateAfterMode,
 ) -> None:
     async def scenario() -> None:
         guild_a = music_ctl.guild(1, name="Alpha")
         guild_b = music_ctl.guild(2, name="Beta")
-        vc_a = music_ctl.register_vc(guild_a, connected=True)
+        vc_a = music_ctl.register_vc(guild_a, connected=True, late_after_mode=late_after_mode)
         music_ctl.claim(guild_a)
         music_ctl.play(vc_a)
 
-        # Stopping disconnects vc_a, whose live player fires after(None) late from its thread.
+        # Stopping disconnects vc_a, whose live player fires after(None) from its thread
+        # (either immediately before stop() returns or deferred onto the next loop turn).
         stopped = await music_ctl.stop(guild_a)
-        # Another guild claims music before attaching its mixer; vc_a's late after must not
+        # Another guild claims music before attaching its mixer; vc_a's after must not
         # schedule a restart or tear down guild B's claim.
         music_ctl.claim(guild_b)
         await music_ctl.drain_restart()

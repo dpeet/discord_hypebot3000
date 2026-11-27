@@ -388,13 +388,19 @@ class MusicSession:
         return self.player.mixer
 
     def claim(self, guild: discord.Guild) -> bool:
-        """Claim music ownership for `guild`; return whether `guild` already owned it."""
+        """Claim music ownership for `guild`; return whether `guild` already owned it.
+
+        The caller holds `lock`.
+        """
         was_on = self._guild_id == guild.id
         self._guild_id = guild.id
         return was_on
 
     def play(self, vc: discord.VoiceClient) -> None:
-        """Give the mixer a fresh AudioPlayer, tagging its `after` hook with a new generation."""
+        """Give the mixer a fresh AudioPlayer, tagging its `after` hook with a new generation.
+
+        The caller holds `lock`.
+        """
         assert self.player is not None
         # Runs on the event loop (join and restart both call it there); the player thread's
         # `after` hops back to this loop.
@@ -417,7 +423,10 @@ class MusicSession:
     async def stop_locked(
         self, guild: discord.Guild | None, *, leave_voice: bool = True
     ) -> None:
-        """Drop the Sendspin player (MA then shows it unavailable) and, by default, leave voice."""
+        """Drop the Sendspin player (MA then shows it unavailable) and, by default, leave voice.
+
+        The caller holds `lock`; `stop()` takes it.
+        """
         self._guild_id = None
         self._generation += 1  # the player stop below fires an `after` that must not restart
         self._quick_restarts, self._last_restart = 0, float("-inf")  # the budget is per session

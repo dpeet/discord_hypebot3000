@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from typing import cast
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import discord
@@ -287,6 +287,139 @@ def test_failed_join_keeps_existing_music_session(
     music_ctl.run(scenario())
 
 
+def test_join_connect_timeout_rolls_back_new_claim(
+    music_ctl: MusicController,
+) -> None:
+    async def scenario() -> None:
+        guild = music_ctl.guild()
+
+        async def _timeout_connect(*_args: object, **_kwargs: object) -> FakeVoiceClient:
+            raise TimeoutError("voice handshake timed out")
+
+        channel = music_ctl.channel(
+            10, guild=guild, name="target-room", connect_side_effect=_timeout_connect
+        )
+        interaction = FakeInteraction(guild, make_member(1, guild, channel=channel))
+
+        await _call_music_join(interaction)
+
+        assert not music_ctl.music_on(guild)
+        assert music_ctl.voice_client(guild) is None
+        assert music_ctl.player_start.await_count == 0
+        music_ctl.player_stop.assert_awaited_once()
+        interaction.followup.send.assert_awaited_once()
+        assert "Couldn't start music:" in interaction.followup_text
+        assert "voice handshake timed out" in interaction.followup_text
+
+    music_ctl.run(scenario())
+
+
+def test_join_player_start_error_rolls_back_new_claim(
+    music_ctl: MusicController,
+) -> None:
+    async def scenario() -> None:
+        guild = music_ctl.guild()
+        created_vcs: list[FakeVoiceClient] = []
+        channel = music_ctl.channel(10, guild=guild, name="target-room")
+        default_connect = cast("AsyncMock", channel.connect)
+
+        async def _tracking_connect(*args: object, **kwargs: object) -> FakeVoiceClient:
+            vc = cast("FakeVoiceClient", await default_connect(*args, **kwargs))
+            created_vcs.append(vc)
+            return vc
+
+        cast("Any", channel).connect = AsyncMock(side_effect=_tracking_connect)
+        music_ctl.player_start.side_effect = OSError("data dir not writable")
+        interaction = FakeInteraction(guild, make_member(1, guild, channel=channel))
+
+        await _call_music_join(interaction)
+
+        assert len(created_vcs) == 1
+        vc = created_vcs[0]
+        assert vc.play_count == 1
+        assert vc.disconnect_calls == [True]
+        assert not vc.connected
+        assert not music_ctl.music_on(guild)
+        assert music_ctl.voice_client(guild) is None
+        music_ctl.player_start.assert_awaited_once()
+        music_ctl.player_stop.assert_awaited_once()
+        interaction.followup.send.assert_awaited_once()
+        assert "Couldn't start music:" in interaction.followup_text
+        assert "data dir not writable" in interaction.followup_text
+
+    music_ctl.run(scenario())
+
+
+def test_join_player_start_error_keeps_existing_session(
+    music_ctl: MusicController,
+) -> None:
+    async def scenario() -> None:
+        guild = music_ctl.guild()
+        channel = music_ctl.channel(10, guild=guild, name="music-room")
+        vc = music_ctl.register_vc(guild, channel, connected=True)
+        music_ctl.claim(guild)
+        music_ctl.play(vc)
+        music_ctl.player_start.side_effect = OSError("data dir unavailable")
+        interaction = FakeInteraction(guild, make_member(1, guild, channel=channel))
+
+        await _call_music_join(interaction)
+
+        assert music_ctl.music_on(guild)
+        assert music_ctl.voice_client(guild) is vc
+        assert vc.disconnect_calls == []
+        assert vc.is_connected()
+        assert vc.source is music_ctl.mixer
+        music_ctl.player_start.assert_awaited_once()
+        assert music_ctl.player_stop.await_count == 0
+        interaction.followup.send.assert_awaited_once()
+        assert "Couldn't start music:" in interaction.followup_text
+        assert "data dir unavailable" in interaction.followup_text
+
+    music_ctl.run(scenario())
+
+
+@pytest.mark.parametrize("outcome", ["raises", "cancelled"])
+def test_join_succeeds_when_pending_preconnect_fails_or_is_cancelled(
+    music_ctl: MusicController,
+    outcome: str,
+) -> None:
+    async def scenario() -> None:
+        guild = music_ctl.guild()
+        channel = music_ctl.channel(10, guild=guild)
+        if outcome == "raises":
+
+            async def _failing_preconnect() -> FakeVoiceClient:
+                await asyncio.sleep(0)
+                raise RuntimeError("preconnect handshake failed")
+
+            task = asyncio.create_task(_failing_preconnect())
+        else:
+
+            async def _hanging_preconnect() -> FakeVoiceClient:
+                await asyncio.Event().wait()
+                raise AssertionError("unreachable")
+
+            task = asyncio.create_task(_hanging_preconnect())
+            task.cancel()
+
+        hb._voice_connect_tasks[guild.id] = task
+        interaction = FakeInteraction(guild, make_member(1, guild, channel=channel))
+
+        await _call_music_join(interaction)
+
+        vc = music_ctl.voice_client(guild)
+        assert vc is not None
+        assert vc.channel == channel
+        assert vc.source is music_ctl.mixer
+        assert vc.play_count == 1
+        assert music_ctl.music_on(guild)
+        music_ctl.player_start.assert_awaited_once()
+        assert music_ctl.player_stop.await_count == 0
+        assert "Music on" in interaction.followup_text
+
+    music_ctl.run(scenario())
+
+
 def test_join_sets_claim_before_awaiting_pending_preconnect(
     music_ctl: MusicController,
 ) -> None:
@@ -429,16 +562,15 @@ def test_restart_and_join_racing_serialize_to_single_mixer_attach(
         guild = music_ctl.guild()
         connect_entered = asyncio.Event()
         release_connect = asyncio.Event()
-        created_vcs: list[FakeVoiceClient] = []
+        channel = music_ctl.channel(10, guild=guild)
+        default_connect = cast("AsyncMock", channel.connect)
 
-        async def _gated_connect(*_args: object, **_kwargs: object) -> FakeVoiceClient:
+        async def _gated_connect(*args: object, **kwargs: object) -> FakeVoiceClient:
             connect_entered.set()
             await asyncio.wait_for(release_connect.wait(), 2)
-            vc = music_ctl.register_vc(guild, channel, connected=True)
-            created_vcs.append(vc)
-            return vc
+            return cast("FakeVoiceClient", await default_connect(*args, **kwargs))
 
-        channel = music_ctl.channel(10, guild=guild, connect_side_effect=_gated_connect)
+        cast("Any", channel).connect = AsyncMock(side_effect=_gated_connect)
         vc1 = music_ctl.register_vc(guild, channel, connected=True)
         music_ctl.claim(guild)
         music_ctl.play(vc1)
@@ -461,24 +593,25 @@ def test_restart_and_join_racing_serialize_to_single_mixer_attach(
         assert vc1.stop_count == 0
         assert music_ctl.restart_active()
 
-        # Release join; it attaches the mixer once and the stale restart exits cleanly.
+        # Release join: because vc1 is still registered, channel.connect() raises
+        # ClientException("Already connected to a voice channel."). Since music was already
+        # claimed (was_on), join keeps the session and replies with the error; once join
+        # releases music.lock, the pending restart attaches the mixer once on vc1.
         release_connect.set()
         await asyncio.wait_for(join_task, timeout=2.0)
         await music_ctl.drain_restart()
 
-        assert len(created_vcs) == 1
-        vc2 = created_vcs[0]
-        assert vc1.play_count == 1
-        assert vc1.stop_count == 0
-        assert vc2.play_count == 1
-        assert vc2.source is music_ctl.mixer
-        assert music_ctl.voice_client(guild) is vc2
+        assert vc1.play_count == 2
+        assert vc1.stop_count == 1
+        assert vc1.source is music_ctl.mixer
+        assert music_ctl.voice_client(guild) is vc1
         assert music_ctl.music_on(guild)
         assert not music_ctl.restart_active()
         assert music_ctl.player_stop.await_count == 0
-        music_ctl.player_start.assert_awaited_once()
-        assert "Music on" in join_interaction.followup_text
-        assert "restarted it" not in caplog.text
+        assert music_ctl.player_start.await_count == 0
+        assert "Couldn't start music:" in join_interaction.followup_text
+        assert "Already connected to a voice channel." in join_interaction.followup_text
+        assert caplog.text.count("restarted it") == 1
 
     with caplog.at_level(logging.INFO):
         music_ctl.run(scenario())

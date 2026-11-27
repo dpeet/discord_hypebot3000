@@ -8,7 +8,15 @@ from unittest.mock import MagicMock
 import audioop
 import pytest
 
-from music import FRAME_BYTES, PREBUFFER_BYTES, SAMPLE_WIDTH, SILENCE, MusicMixer, PcmBuffer
+from music import (
+    FRAME_BYTES,
+    GAIN_STEP_PER_FRAME,
+    PREBUFFER_BYTES,
+    SAMPLE_WIDTH,
+    SILENCE,
+    MusicMixer,
+    PcmBuffer,
+)
 from tests.fakes import FakeAudioSource
 
 
@@ -167,3 +175,32 @@ def test_overlay_read_exception_ends_overlay_and_keeps_music_playing() -> None:
     assert overlay.cleanup_count == 1
     assert audioop.rms(frame_on_error, SAMPLE_WIDTH) > 0
     assert audioop.rms(next_frame, SAMPLE_WIDTH) > 0
+
+
+def test_music_gain_ramps_gradually_by_gain_step_per_frame() -> None:
+    buf = PcmBuffer()
+    mixer = MusicMixer(buf, duck_gain=0.25)
+    amplitude = 10_000
+    music_frame = _constant_pcm_frame(amplitude)
+    frames_needed = (PREBUFFER_BYTES // FRAME_BYTES) + 30
+    buf.feed(music_frame * frames_needed)
+
+    # Ramp up from 0.0 to 1.0: each frame must move by at most GAIN_STEP_PER_FRAME.
+    mixer.set_music_gain(1.0)
+    up_gains = [audioop.rms(mixer.read(), SAMPLE_WIDTH) / amplitude for _ in range(12)]
+    assert up_gains[0] == pytest.approx(GAIN_STEP_PER_FRAME, abs=0.01)
+    prev = 0.0
+    for gain in up_gains:
+        assert gain - prev <= GAIN_STEP_PER_FRAME + 0.01
+        prev = gain
+    assert up_gains[-1] == pytest.approx(1.0, abs=0.01)
+
+    # Ramp down from 1.0 to 0.0: per-frame drop must also stay clamped.
+    mixer.set_music_gain(0.0)
+    down_gains = [audioop.rms(mixer.read(), SAMPLE_WIDTH) / amplitude for _ in range(12)]
+    assert down_gains[0] == pytest.approx(1.0 - GAIN_STEP_PER_FRAME, abs=0.01)
+    prev = 1.0
+    for gain in down_gains:
+        assert prev - gain <= GAIN_STEP_PER_FRAME + 0.01
+        prev = gain
+    assert down_gains[-1] == pytest.approx(0.0, abs=0.01)

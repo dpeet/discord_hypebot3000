@@ -6,10 +6,12 @@ import asyncio
 import logging
 import threading
 from collections.abc import Callable, Iterable
-from typing import cast
+from typing import Literal, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
+
+LateAfterMode = Literal["deferred", "immediate"]
 
 logger = logging.getLogger(__name__)
 
@@ -142,11 +144,15 @@ class FakeVoiceClient:
         *,
         connected: bool = True,
         remove_from_registry: Callable[[int], None] | None = None,
+        late_after_mode: LateAfterMode = "deferred",
     ) -> None:
+        if late_after_mode not in ("deferred", "immediate"):
+            raise ValueError(f"unsupported late_after_mode: {late_after_mode!r}")
         self.guild = guild
         self.channel = channel
         self.connected = connected
         self._remove_from_registry = remove_from_registry
+        self.late_after_mode = late_after_mode
         self.source: discord.AudioSource | None = None
         self.after: Callable[[Exception | None], object] | None = None
         self._player_alive = False
@@ -211,6 +217,10 @@ class FakeVoiceClient:
                 done.set()
 
         thread = threading.Thread(target=_worker, daemon=True)
+        if self.late_after_mode == "immediate":
+            thread.start()
+            assert done.wait(timeout=2.0), "immediate late-after worker thread did not finish"
+            return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:

@@ -7,6 +7,7 @@ import contextlib
 import logging
 import struct
 import threading
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
@@ -68,6 +69,29 @@ def test_flush_batch_disconnects_when_music_is_not_claimed(
     music_ctl.run(scenario())
 
 
+def test_flush_batch_keeps_voice_while_walkon_is_playing(
+    music_ctl: MusicController,
+) -> None:
+    async def scenario() -> None:
+        guild = music_ctl.guild()
+        channel = music_ctl.channel(10, guild=guild)
+        # No music claimed; only an active walk-on prevents disconnect.
+        vc = music_ctl.register_vc(guild, channel, connected=True)
+        walkon = FakeAudioSource([SILENCE])
+        vc.play(walkon)
+        departed = make_member(101, guild, channel=None, name="Alice")
+        hb.pending_batches[(guild.id, channel.id)] = [(departed, channel)]
+
+        await asyncio.wait_for(hb.flush_batch(guild.id, channel.id), 2)
+
+        assert vc.is_connected_calls >= 1
+        assert vc.disconnect_calls == []
+        assert vc.connected
+        assert vc.source is walkon
+
+    music_ctl.run(scenario())
+
+
 # =============================================================================
 # idle_disconnect (driven through audio_queue_consumer)
 # =============================================================================
@@ -94,12 +118,49 @@ def test_idle_disconnect_keeps_voice_while_music_is_claimed(
         hb.queue_consumers[guild.id] = consumer
         try:
             queue.put_nowait(([], channel, "walkon.mp3", False, None, False, None))
-            await wait_until(lambda: vc.is_connected_calls >= 1)
-            await music_ctl.flush()
+            await music_ctl.wait_idle_disconnect()
 
             play_stub.assert_awaited_once()
+            assert vc.is_connected_calls >= 1
             assert vc.disconnect_calls == []
             assert vc.connected
+        finally:
+            consumer.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait_for(consumer, 2)
+
+    music_ctl.run(scenario())
+
+
+def test_idle_disconnect_keeps_voice_while_walkon_is_playing(
+    music_ctl: MusicController,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(hb, "IDLE_DISCONNECT_SECONDS", 0.02)
+    play_stub = AsyncMock()
+    monkeypatch.setattr(hb, "play_queued_audio", play_stub)
+
+    async def scenario() -> None:
+        guild = music_ctl.guild()
+        channel = music_ctl.channel(10, guild=guild)
+        # No music claimed; only an active walk-on prevents disconnect.
+        vc = music_ctl.register_vc(guild, channel, connected=True)
+        walkon = FakeAudioSource([SILENCE])
+        vc.play(walkon)
+
+        queue: asyncio.Queue[object] = asyncio.Queue()
+        hb.audio_queues[guild.id] = queue
+        consumer = asyncio.create_task(hb.audio_queue_consumer(guild.id))
+        hb.queue_consumers[guild.id] = consumer
+        try:
+            queue.put_nowait(([], channel, "walkon.mp3", False, None, False, None))
+            await music_ctl.wait_idle_disconnect()
+
+            play_stub.assert_awaited_once()
+            assert vc.is_connected_calls >= 1
+            assert vc.disconnect_calls == []
+            assert vc.connected
+            assert vc.source is walkon
         finally:
             consumer.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -127,8 +188,7 @@ def test_idle_disconnect_disconnects_when_music_is_not_claimed(
         hb.queue_consumers[guild.id] = consumer
         try:
             queue.put_nowait(([], channel, "walkon.mp3", False, None, False, None))
-            await wait_until(lambda: len(vc.disconnect_calls) == 1)
-            await music_ctl.flush()
+            await music_ctl.wait_idle_disconnect()
 
             play_stub.assert_awaited_once()
             assert vc.disconnect_calls == [False]
@@ -210,24 +270,33 @@ def test_play_queued_audio_hands_same_channel_walkon_to_mixer_overlay(
         assert vc.move_to_calls == []
         assert opus_factory.call_count == 0
 
-        # Drive mixer.read() from a worker thread (as discord.py's AudioPlayer does), pacing
-        # one 20 ms frame so the event loop is asleep inside wait_for when on_done runs.
-        start_reading = threading.Event()
+        # Drive mixer.read() from a worker thread (as discord.py's AudioPlayer does).
+        # Wait until the event loop actually enters selector.select(timeout>0.1) for
+        # wait_for(play_task) before finishing the overlay, so a non-threadsafe done.set()
+        # cannot accidentally ride an already-ready loop turn.
+        loop = asyncio.get_running_loop()
+        selector = cast("Any", loop)._selector
+        orig_select = selector.select
+        loop_sleeping = threading.Event()
         frames_read: list[bytes] = []
         thread_errors: list[BaseException] = []
 
+        def _watched_select(timeout: float | None = None) -> object:
+            if timeout is None or timeout > 0.1:
+                loop_sleeping.set()
+            return orig_select(timeout)
+
         def _player_thread() -> None:
             try:
-                assert start_reading.wait(timeout=2.0)
+                assert loop_sleeping.wait(timeout=2.0)
                 frames_read.append(music_ctl.mixer.read())
-                threading.Event().wait(0.02)
                 frames_read.append(music_ctl.mixer.read())
             except BaseException as exc:
                 thread_errors.append(exc)
 
         player_thread = threading.Thread(target=_player_thread, daemon=True)
+        selector.select = _watched_select
         player_thread.start()
-        asyncio.get_running_loop().call_soon(start_reading.set)
         try:
             try:
                 await asyncio.wait_for(play_task, timeout=1.0)
@@ -236,6 +305,7 @@ def test_play_queued_audio_hands_same_channel_walkon_to_mixer_overlay(
                     "play_queued_audio did not wake after player thread finished overlay"
                 )
         finally:
+            selector.select = orig_select
             if not play_task.done():
                 play_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):

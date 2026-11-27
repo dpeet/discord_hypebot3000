@@ -88,12 +88,17 @@ Scope: the music state globals in `hypebot3000.py` and the functions `get_music_
 |---|---|---|
 | The fake's `stop()` fires a live player's `after` late, from another thread | `AudioPlayer.run()` calls `_call_after()` in `finally` when its thread exits (discord/player.py); a fake that never fired it left the generation checks unguarded (4 of 37 mutations survived) | 1.4 |
 | Fake `stop()`/`disconnect()` and the player mocks yield to the loop, and the fakes call `source.cleanup()` after `after` | A mock that never suspends let `stop_locked` finish in one step, so deleting the restart task's self-cancel guard left every test green; real `AudioPlayer.run` cleans up the source after `after` | 1.4 |
+| The fake `channel.connect()` raises "Already connected" while the guild has a registered voice client | `abc.Connectable.connect` does; the overwrite let a race test pin a join outcome production can't produce | 1.4 |
+| A mutation counts as killed only when a test it names fails | A kill by an unrelated failure proves nothing about the invariant | 3.1 |
+| Each test gets a fresh `SendspinMusicPlayer` and mixer | Reusing the module player leaked ramp gain and volume between tests | 1.5 |
+| Mixer unit tests build `MusicMixer` directly; the fixture-only rule covers lifecycle tests | The mixer has no lifecycle to hide, and it didn't move | 2.3 |
+| `play()` captures the running loop instead of reading `bot.loop` later | Equivalent while the bot runs; only differs after `bot.close()`, which the container never calls | 4.1 |
 | Plain `asyncio.run` per test, no pytest-asyncio | One less dependency; each test owns its loop | 1.5 |
 | Fresh lock and state per test | A module-level `asyncio.Lock` contended in one loop raises "bound to a different event loop" in the next (Python 3.14, checked 2026-11-26) | 1.5 |
 | Waits end on a condition or signal, never a fixed sleep | Fixed sleeps race on a loaded box and can't prove a negative | 1.6 |
 | Session takes the client and looks up voice clients itself | Injected lookup callables risk patches that silently stop applying | 4.1 |
 | `stop()` takes the lock; `stop_locked()` requires it held | The lock isn't reentrant; join and restart already hold it | 4.1 |
-| `PcmBuffer` and volume-command unit tests left out | The move doesn't touch that code | 2.3 |
+| `PcmBuffer`, volume-command and `SendspinMusicPlayer` unit tests left out | The move doesn't touch that code; the player is mocked at its start/stop boundary | 2.3 |
 
 ## Rejected ideas
 
