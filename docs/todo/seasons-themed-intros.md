@@ -27,13 +27,13 @@ Generalize the hardcoded "NFL intro" audio type into named, swappable **seasons*
   - A5. If `themes.json` is absent, the bot reads legacy `nfl_themes.json` — no behavior change until migration.
   - A6. Empty/missing/malformed pool degrades to plain TTS (the existing `intro`→`tts` fallthrough), never crashes.
 
-**Constraints:** single-file `hypebot3000.py`; keep existing path-traversal + trim validation; homelab scale (no per-season weighting, no test-suite requirement — repo has none).
+**Constraints:** single-file `hypebot3000.py`; keep existing path-traversal + trim validation; homelab scale (no per-season weighting, no test-suite requirement; the pytest suite in `tests/` covers only the music lifecycle).
 
 ## 2. Documentation Review
 
 - AGENTS.MD / CLAUDE.md (CLAUDE.md is `@AGENTS.MD`): describes flows 5 (NFL Intro Mixing), 3 (Audio Type Selection), env vars `AUDIO_WEIGHT_*`, config file list, and `!testaudio nfl`. **All need updating** to the season/intro vocabulary.
 - `.env.example`: lines 17-22 document `AUDIO_WEIGHT_NFL` and the "nfl" comment. Update to `AUDIO_WEIGHT_INTRO`.
-- No `pyproject`/test tooling implies a unit suite — validation is manual via `!testaudio` and `test_audio.py`. No `docs/todo/` entries pre-existed (this is the first).
+- The pytest suite in `tests/` covers only the music lifecycle, so seasons validation is manual via `!testaudio` and `test_audio.py`.
 - `docs/complete/nfl-intro-walkon.md` is the original design doc for the mechanism being generalized (reference, not edited).
 
 Conventions: config as data in `audio/*.json`, loaders return `list[dict]`, path-traversal guard via `is_relative_to(audio_dir)`, graceful fallthrough on any audio failure.
@@ -95,7 +95,7 @@ Patterns cited: mirrors `load_audio_mapping`/`load_file_metadata` (JSON loader r
 - [x] Similar pattern exists — `load_nfl_themes` is the direct template; loader/return shape unchanged so `get_random_theme`, `_warmup_loudnorm_cache`, `get_file_trim` consume it identically.
 - [x] Dependencies available — no new packages; FFmpeg/mixer reused as-is.
 - [x] No conflicting refactor needed — rename is mechanical; return-shape stable.
-- [x] Tests follow existing patterns — repo has no unit suite; validation is manual (`!testaudio`, `test_audio.py`) per §7 checklist. `load_theme_pool` is pure and unit-testable if a suite is ever added.
+- [x] Tests follow existing patterns — seasons have no automated tests (the `tests/` suite covers only the music lifecycle); validation is manual (`!testaudio`, `test_audio.py`) per §7 checklist. `load_theme_pool` is pure and could get a test in `tests/`.
 - [x] Pre-mortem mitigations incorporated (grep gate, startup log, env fallback).
 - [x] Riskiest/uncertain resolved or staged — rename inventory enumerated (§7); Top Gun content is Phase 0.
 - [x] Gate audit answered — failure paths logged, assumptions verified, edges enumerated (§4).
