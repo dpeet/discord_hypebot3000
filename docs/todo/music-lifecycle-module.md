@@ -34,38 +34,38 @@ Scope: `hypebot3000.py` L139-167 state and the functions `get_music_mixer`, `sto
 
 | Phase | Scope | Status |
 |-------|-------|--------|
-| 1 | Test scaffolding | Pending |
-| 2 | Characterization tests on babed20 | Pending |
-| 3 | Mutation harness, commit tests | Pending |
-| 4 | Move into MusicSession | Pending |
+| 1 | Test scaffolding | Done |
+| 2 | Characterization tests on babed20 | Done |
+| 3 | Mutation harness, commit tests | Done |
+| 4 | Move into MusicSession | Active |
 | 5 | Verify, docs, commit | Pending |
 
 ## Plan
 
 ### Phase 1: Test scaffolding
 
-- [ ] 1.1 Add `pytest` to the dev group with `uv add --dev pytest`, so `uv.lock` updates (the Docker build runs `uv sync --frozen`)
-- [ ] 1.2 `[tool.pytest.ini_options] testpaths = ["tests"]`, `pythonpath = ["."]` (keeps the root CLI `test_audio.py` out of collection)
-- [ ] 1.3 `tests/conftest.py`: set `os.environ["MUSIC_SENDSPIN_URL"]` and `MUSIC_DATA_DIR` (a temp dir removed at session end) unconditionally, without importing `hypebot3000` at module top
-- [ ] 1.4 `FakeVoiceClient`: `guild`, `channel`, `source`, `is_connected()`, `is_playing()`; `play()` raises `discord.ClientException` when not connected or already playing (as `VoiceClient.play` does); `stop()` clears the source without firing `after`; `disconnect(force=)` records `force` and removes itself from the registry; `player_dies()` fires the saved `after(None)`, optionally from a worker thread
-- [ ] 1.5 Per-test fixture: fresh event loop via `asyncio.run`, `bot.loop` set to it, `bot.get_guild` backed by one canonical fake guild per id, fakes registered with `bot._connection._add_voice_client`, `music_player.start`/`stop` as `AsyncMock`, short restart window/poll (window ≥ 10× poll), all music state reset including a fresh lock; teardown cancels and awaits every task it owns and releases any overlay. The fixture asserts each attribute it patches exists on the module it patches
-- [ ] 1.6 Wait helper: poll a condition until true or 2 s; a negative assertion first waits on an explicit signal (fake `is_connected()` call count) that the restart loop polled at least twice
-- [ ] 1.7 Fakes are `MagicMock(spec=discord.X)`/`AsyncMock` or small classes behind `cast`; `music_join.callback` called through a `cast`, because ty rejects the union-typed callback
+- [x] 1.1 Add `pytest` to the dev group with `uv add --dev pytest`, so `uv.lock` updates (the Docker build runs `uv sync --frozen`)
+- [x] 1.2 `[tool.pytest.ini_options] testpaths = ["tests"]`, `pythonpath = ["."]` (keeps the root CLI `test_audio.py` out of collection)
+- [x] 1.3 `tests/conftest.py`: set `os.environ["MUSIC_SENDSPIN_URL"]` and `MUSIC_DATA_DIR` (a temp dir removed at session end) unconditionally, without importing `hypebot3000` at module top
+- [x] 1.4 `FakeVoiceClient`: `guild`, `channel`, `source`, `is_connected()`, `is_playing()`; `play()` raises `discord.ClientException` when not connected or already playing (as `VoiceClient.play` does); `stop()` on a live player fires the saved `after(None)` late from another thread, as discord.py's player thread does on exit; `disconnect(force=)` records `force`, stops, and removes itself from the registry; `player_dies(ended=True)` (EOF or exception: `is_playing()` False, source kept) and `player_dies(ended=False)` (voice-down abort: still "playing") fire `after(None)`, optionally from a worker thread
+- [x] 1.5 Per-test fixture: fresh event loop via `asyncio.run`, `bot.loop` set to it, `bot.get_guild` backed by one canonical fake guild per id, fakes registered with `bot._connection._add_voice_client`, `music_player.start`/`stop` as `AsyncMock`, short restart window/poll (window ≥ 10× poll), all music state reset including a fresh lock; teardown cancels and awaits every task it owns and releases any overlay. The fixture asserts each attribute it patches exists on the module it patches
+- [x] 1.6 Wait helper: poll a condition until true or 2 s; a negative assertion first waits on an explicit signal (fake `is_connected()` call count) that the restart loop polled at least twice
+- [x] 1.7 Fakes are `MagicMock(spec=discord.X)`/`AsyncMock` or small classes behind `cast`; `music_join.callback` called through a `cast`, because ty rejects the union-typed callback
 
 ### Phase 2: Characterization tests on babed20
 
-- [ ] 2.1 Restart (tests/test_music_lifecycle.py): restart after death; stale callback ignored; same generation reported twice restarts once; callback from a worker thread restarts; voice down past the window stops and force-disconnects ("Voice not back within"); kick stops without disconnect ("Bot left the music voice channel"); a walk-on's new voice client isn't hijacked; quick-failure cap stops ("keeps failing"); counter resets after the healthy period; replay raising `ClientException` stops; guild gone stops ("a removed guild"); restart clears the stale PCM buffer
-- [ ] 2.2 Stop: leave cancels a pending restart; budget resets per session (stop then rejoin in one test); `force=True` disconnect; pending overlay released; a walk-on playing isn't disconnected; MA player stopped
-- [ ] 2.3 Mixer (tests/test_music.py): `cleanup()` leaves a playing overlay alone; `release_overlay()` ends it and runs `on_done`; a stale overlay EOF doesn't end a newer overlay; music ducks while an overlay plays
-- [ ] 2.4 Callers through `hypebot3000`: `idle_disconnect` and `flush_batch` (a batch whose members all left) keep voice while music is claimed and disconnect when not; `play_queued_audio` skips a walk-on in another channel ("Skipping walk-on in") and hands a same-channel walk-on to the mixer; `get_music_mixer` is None when voice is down; `on_guild_remove` stops only the owning guild's music
-- [ ] 2.5 Commands: join success (replies "Music on", mixer attached, `start` awaited); rejoin same channel and move to another channel without re-attaching; disabled music; caller not in voice; another guild owns music; walk-on playing refused; timed-out move → error, rollback, `start` not awaited; failed join keeps an existing session; claim set before a pending pre-connect is awaited; join and leave racing; leave success ("Music off", "Music stopped in"); leave when not playing; a delayed leave doesn't stop another guild's music
-- [ ] 2.6 `uv run pytest`, `uvx ruff check`, `uvx ty check` all green on babed20
+- [x] 2.1 Restart (tests/test_music_lifecycle.py): restart after death; stale callback ignored; same generation reported twice restarts once; callback from a worker thread restarts; voice down past the window stops and force-disconnects ("Voice not back within"); kick stops without disconnect ("Bot left the music voice channel"); a walk-on's new voice client isn't hijacked; quick-failure cap stops ("keeps failing"); counter resets after the healthy period; replay raising `ClientException` stops; guild gone stops ("a removed guild"); restart clears the stale PCM buffer
+- [x] 2.2 Stop: leave cancels a pending restart; budget resets per session (stop then rejoin in one test); `force=True` disconnect; pending overlay released; a walk-on playing isn't disconnected; MA player stopped
+- [x] 2.3 Mixer (tests/test_music.py): `cleanup()` leaves a playing overlay alone; `release_overlay()` ends it and runs `on_done`; a stale overlay EOF doesn't end a newer overlay; music ducks while an overlay plays
+- [x] 2.4 Callers through `hypebot3000`: `idle_disconnect` and `flush_batch` (a batch whose members all left) keep voice while music is claimed and disconnect when not; `play_queued_audio` skips a walk-on in another channel ("Skipping walk-on in") and hands a same-channel walk-on to the mixer; `get_music_mixer` is None when voice is down; `on_guild_remove` stops only the owning guild's music
+- [x] 2.5 Commands: join success (replies "Music on", mixer attached, `start` awaited); rejoin same channel and move to another channel without re-attaching; disabled music; caller not in voice; another guild owns music; walk-on playing refused; timed-out move → error, rollback, `start` not awaited; failed join keeps an existing session; claim set before a pending pre-connect is awaited; join and leave racing; leave success ("Music off", "Music stopped in"); leave when not playing; a delayed leave doesn't stop another guild's music
+- [x] 2.6 `uv run pytest`, `uvx ruff check`, `uvx ty check` all green on babed20
 
 ### Phase 3: Mutation harness, commit tests
 
-- [ ] 3.1 `tests/mutate.py`: list of `(name, why, exact_substring, replacement)` applied one at a time to a temp copy of the tree, each requiring a non-zero pytest exit; exits non-zero if any pattern is absent or ambiguous, or any mutation survives
-- [ ] 3.2 One mutation per invariant in 2.1-2.5 (drop the generation bump, drop the restart-task cancel, drop `force=True`, drop `release_overlay`, drop `buffer.clear`, drop the claim checks in `idle_disconnect`/`flush_batch`, drop the channel check in join, invert the stale-generation check, ...); a survivor gets a test or is recorded as accepted in the Decision log
-- [ ] 3.3 Commit `test(music): characterize lifecycle before moving it` (tests, harness, pyproject, uv.lock)
+- [x] 3.1 `tests/mutate.py`: list of `(name, why, exact_substring, replacement)` applied one at a time to a temp copy of the tree, each requiring a non-zero pytest exit; exits non-zero if any pattern is absent or ambiguous, or any mutation survives
+- [x] 3.2 One mutation per invariant in 2.1-2.5 (drop the generation bump, drop the restart-task cancel, drop `force=True`, drop `release_overlay`, drop `buffer.clear`, drop the claim checks in `idle_disconnect`/`flush_batch`, drop the channel check in join, invert the stale-generation check, ...); a survivor gets a test or is recorded as accepted in the Decision log
+- [x] 3.3 Commit `test(music): characterize lifecycle before moving it` (tests, harness, pyproject, uv.lock)
 
 ### Phase 4: Move into MusicSession
 
@@ -86,6 +86,7 @@ Scope: `hypebot3000.py` L139-167 state and the functions `get_music_mixer`, `sto
 
 | Decision | Because | See |
 |---|---|---|
+| The fake's `stop()` fires a live player's `after` late, from another thread | `AudioPlayer.run()` calls `_call_after()` in `finally` when its thread exits (discord/player.py); a fake that never fired it left the generation checks unguarded (4 of 37 mutations survived) | 1.4 |
 | Plain `asyncio.run` per test, no pytest-asyncio | One less dependency; each test owns its loop | 1.5 |
 | Fresh lock and state per test | A module-level `asyncio.Lock` contended in one loop raises "bound to a different event loop" in the next (Python 3.14, checked 2026-11-26) | 1.5 |
 | Waits end on a condition or signal, never a fixed sleep | Fixed sleeps race on a loaded box and can't prove a negative | 1.6 |

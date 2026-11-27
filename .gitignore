@@ -15,3 +15,4 @@ __pycache__/
 audio/cache
 data/
 audio/test
+.pytest_cache/

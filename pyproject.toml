@@ -23,6 +23,7 @@ discord-py = { url = "https://github.com/Rapptz/discord.py/archive/283cafbd45f96
 
 [dependency-groups]
 dev = [
+    "pytest>=9.2.0",
     "ruff>=0.15.13",
     "ty>=0.0.37",
 ]
@@ -33,4 +34,8 @@ target-version = "py314"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "ASYNC"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
 
