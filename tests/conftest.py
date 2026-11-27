@@ -53,11 +53,13 @@ class MusicController:
         self,
         hb: Any,
         monkeypatch: pytest.MonkeyPatch,
+        session: MusicSession,
         player_start: AsyncMock,
         player_stop: AsyncMock,
     ) -> None:
         self._hb = hb
         self._monkeypatch = monkeypatch
+        self._sessions: list[MusicSession] = [session]
         self.player_start = player_start
         self.player_stop = player_stop
         self._guilds: dict[int, discord.Guild] = {}
@@ -119,7 +121,9 @@ class MusicController:
 
     def disable_music(self) -> None:
         """Simulate `MUSIC_SENDSPIN_URL` unset (background music disabled)."""
-        _patch(self._monkeypatch, self._hb, "music", MusicSession(self._hb.bot, None))
+        disabled = MusicSession(self._hb.bot, None)
+        self._sessions.append(disabled)
+        _patch(self._monkeypatch, self._hb, "music", disabled)
 
     def register_vc(
         self,
@@ -204,15 +208,20 @@ class MusicController:
             with contextlib.suppress(asyncio.CancelledError):
                 async with asyncio.timeout(2.0):
                     await asyncio.shield(task)
+            await self.flush()
 
     async def _cleanup_in_loop(self) -> None:
         await self.flush()
-        task = self._session._restart_task
-        if task is not None and not task.done():
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.wait_for(task, 2)
-        self._session._restart_task = None
+        sessions = list(self._sessions)
+        if self._session not in sessions:
+            sessions.append(self._session)
+        for sess in sessions:
+            task = sess._restart_task
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 2)
+            sess._restart_task = None
         for task_map in (
             self._hb.queue_consumers,
             self._hb.batch_timers,
@@ -227,9 +236,10 @@ class MusicController:
         self._hb.pending_batches.clear()
         self._hb.audio_queues.clear()
         self._hb.announced_users.clear()
-        if self._session.player is not None:
-            self._session.player.mixer.release_overlay()
-            self._session.player.buffer.clear()
+        for sess in sessions:
+            if sess.player is not None:
+                sess.player.mixer.release_overlay()
+                sess.player.buffer.clear()
 
     def run(self, coro: Coroutine[object, object, _T]) -> _T:
         """Run `coro` on a fresh event loop bound to `bot.loop`, cleaning up tasks before exit."""
@@ -254,8 +264,11 @@ def music_ctl(monkeypatch: pytest.MonkeyPatch) -> Iterator[MusicController]:
     player = hb.music.player
     assert player is not None, "MUSIC_SENDSPIN_URL must enable music player in tests"
 
-    player_start = AsyncMock()
-    player_stop = AsyncMock()
+    async def _yield() -> None:
+        await asyncio.sleep(0)
+
+    player_start = AsyncMock(side_effect=_yield)
+    player_stop = AsyncMock(side_effect=_yield)
     _patch(monkeypatch, player, "start", player_start)
     _patch(monkeypatch, player, "stop", player_stop)
 
@@ -276,14 +289,19 @@ def music_ctl(monkeypatch: pytest.MonkeyPatch) -> Iterator[MusicController]:
     player.muted = False
     player.mixer.set_music_gain(volume_to_gain(player.volume, False))
 
-    ctl = MusicController(hb, monkeypatch, player_start, player_stop)
+    ctl = MusicController(hb, monkeypatch, session, player_start, player_stop)
     ctl.set_timing(poll=_TEST_RESTART_POLL_SECONDS, window=_TEST_RESTART_WINDOW_SECONDS)
     try:
         yield ctl
     finally:
-        task = hb.music._restart_task
-        if task is not None and not task.done():
-            task.cancel()
+        sessions_to_clean = list(ctl._sessions)
+        if hb.music not in sessions_to_clean:
+            sessions_to_clean.append(hb.music)
+        for sess in sessions_to_clean:
+            task = sess._restart_task
+            if task is not None and not task.done():
+                task.cancel()
+            sess._restart_task = None
         for task_map in (hb.queue_consumers, hb.batch_timers, hb._voice_connect_tasks):
             for bg_task in list(task_map.values()):
                 if not bg_task.done():

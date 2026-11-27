@@ -187,16 +187,26 @@ class FakeVoiceClient:
         self._player_ended = False
         self.play_count += 1
 
-    def _schedule_late_after(self, callback: Callable[[Exception | None], object]) -> None:
-        """Fire a stopped live player's `after(None)` asynchronously from a worker thread."""
+    def _schedule_late_after(
+        self,
+        callback: Callable[[Exception | None], object] | None,
+        source: discord.AudioSource | None,
+    ) -> None:
+        """Fire a stopped live player's `after(None)` and `source.cleanup()` from a thread."""
         done = threading.Event()
         self._pending_after_events.append(done)
 
         def _worker() -> None:
             try:
-                callback(None)
+                if callback is not None:
+                    try:
+                        callback(None)
+                    except Exception:
+                        logger.exception("FakeVoiceClient late after callback failed")
+                if source is not None:
+                    source.cleanup()
             except Exception:
-                logger.exception("FakeVoiceClient late after callback failed")
+                logger.exception("FakeVoiceClient late source cleanup failed")
             finally:
                 done.set()
 
@@ -219,12 +229,13 @@ class FakeVoiceClient:
     def stop(self) -> None:
         self.stop_count += 1
         late_after = self.after if self._player_alive else None
+        late_source = self.source if self._player_alive else None
         self.source = None
         self.after = None
         self._player_alive = False
         self._player_ended = False
-        if late_after is not None:
-            self._schedule_late_after(late_after)
+        if late_after is not None or late_source is not None:
+            self._schedule_late_after(late_after, late_source)
 
     async def move_to(self, channel: discord.VoiceChannel) -> None:
         self.move_to_calls.append(channel)
@@ -232,6 +243,7 @@ class FakeVoiceClient:
             self.channel = channel
 
     async def disconnect(self, *, force: bool = False) -> None:
+        await asyncio.sleep(0)
         self.disconnect_calls.append(force)
         self.stop()
         self.connected = False
@@ -244,7 +256,7 @@ class FakeVoiceClient:
         *,
         ended: bool = True,
     ) -> None:
-        """Invoke the saved `after` callback while leaving `source` set, like AudioPlayer exit.
+        """Invoke the saved `after` callback and `source.cleanup()`, like AudioPlayer exit.
 
         `ended=True` models EOF or exception (AudioPlayer calls its own `stop()`, so
         `is_playing()` becomes False while `source` remains set). `ended=False` models a
@@ -252,9 +264,14 @@ class FakeVoiceClient:
         """
         if self.after is None:
             raise AssertionError("player_dies called with no active after callback")
+        source = self.source
         self._player_alive = False
         self._player_ended = ended
-        self.after(error)
+        try:
+            self.after(error)
+        finally:
+            if source is not None:
+                source.cleanup()
 
     def player_dies_from_thread(
         self,
@@ -262,10 +279,11 @@ class FakeVoiceClient:
         *,
         ended: bool = True,
     ) -> None:
-        """Invoke the saved `after` callback from a real worker thread and join it."""
+        """Invoke the saved `after` callback and `source.cleanup()` from a worker thread."""
         if self.after is None:
             raise AssertionError("player_dies_from_thread called with no active after callback")
         callback = self.after
+        source = self.source
         self._player_alive = False
         self._player_ended = ended
         errors: list[BaseException] = []
@@ -275,6 +293,12 @@ class FakeVoiceClient:
                 callback(error)
             except BaseException as exc:
                 errors.append(exc)
+            finally:
+                if source is not None:
+                    try:
+                        source.cleanup()
+                    except BaseException as exc:
+                        errors.append(exc)
 
         thread = threading.Thread(target=_worker, daemon=True)
         thread.start()

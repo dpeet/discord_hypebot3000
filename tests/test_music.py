@@ -117,3 +117,53 @@ def test_music_ducks_while_overlay_plays() -> None:
         restored_frame = mixer.read()
     restored_rms = audioop.rms(restored_frame, SAMPLE_WIDTH)
     assert restored_rms == pytest.approx(unducked_rms, rel=0.02)
+
+
+def test_play_overlay_raises_while_another_overlay_is_playing() -> None:
+    buf = PcmBuffer()
+    mixer = MusicMixer(buf, duck_gain=0.25)
+    frame1 = _constant_pcm_frame(1_000)
+    overlay1 = FakeAudioSource([frame1])
+    overlay2 = FakeAudioSource([_constant_pcm_frame(2_000)])
+    on_done1 = MagicMock()
+    on_done2 = MagicMock()
+
+    mixer.play_overlay(overlay1, on_done1)
+    with pytest.raises(RuntimeError, match="already playing"):
+        mixer.play_overlay(overlay2, on_done2)
+
+    assert on_done1.call_count == 0
+    assert on_done2.call_count == 0
+    assert overlay1.cleanup_count == 0
+    assert overlay2.cleanup_count == 0
+    assert mixer.read() == frame1
+    assert mixer.read() == SILENCE
+    on_done1.assert_called_once()
+    assert overlay1.cleanup_count == 1
+    assert on_done2.call_count == 0
+
+
+def test_overlay_read_exception_ends_overlay_and_keeps_music_playing() -> None:
+    buf = PcmBuffer()
+    mixer = MusicMixer(buf, duck_gain=0.25)
+    mixer.set_music_gain(1.0)
+    music_frame = _constant_pcm_frame(8_000)
+    frames_needed = (PREBUFFER_BYTES // FRAME_BYTES) + 20
+    buf.feed(music_frame * frames_needed)
+    for _ in range(12):
+        mixer.read()
+
+    def _boom() -> None:
+        raise OSError("ffmpeg pipe closed")
+
+    overlay = FakeAudioSource([], on_read=_boom)
+    on_done = MagicMock()
+    mixer.play_overlay(overlay, on_done)
+
+    frame_on_error = mixer.read()
+    next_frame = mixer.read()
+
+    on_done.assert_called_once()
+    assert overlay.cleanup_count == 1
+    assert audioop.rms(frame_on_error, SAMPLE_WIDTH) > 0
+    assert audioop.rms(next_frame, SAMPLE_WIDTH) > 0

@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import struct
+import threading
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
@@ -202,18 +203,49 @@ def test_play_queued_audio_hands_same_channel_walkon_to_mixer_overlay(
 
         play_task = asyncio.create_task(hb.play_queued_audio([member], channel, "walkon.mp3"))
         await wait_until(lambda: pcm_factory.call_count == 1)
+        await music_ctl.flush()
 
         assert not play_task.done()
         assert vc.play_count == 1
         assert vc.move_to_calls == []
         assert opus_factory.call_count == 0
-        assert music_ctl.mixer.read() == overlay_frame
-        assert not play_task.done()
 
-        # Next read hits overlay EOF and runs on_done, letting play_queued_audio complete.
-        assert music_ctl.mixer.read() == SILENCE
-        await asyncio.wait_for(play_task, timeout=2.0)
+        # Drive mixer.read() from a worker thread (as discord.py's AudioPlayer does), pacing
+        # one 20 ms frame so the event loop is asleep inside wait_for when on_done runs.
+        start_reading = threading.Event()
+        frames_read: list[bytes] = []
+        thread_errors: list[BaseException] = []
 
+        def _player_thread() -> None:
+            try:
+                assert start_reading.wait(timeout=2.0)
+                frames_read.append(music_ctl.mixer.read())
+                threading.Event().wait(0.02)
+                frames_read.append(music_ctl.mixer.read())
+            except BaseException as exc:
+                thread_errors.append(exc)
+
+        player_thread = threading.Thread(target=_player_thread, daemon=True)
+        player_thread.start()
+        asyncio.get_running_loop().call_soon(start_reading.set)
+        try:
+            try:
+                await asyncio.wait_for(play_task, timeout=1.0)
+            except TimeoutError:
+                pytest.fail(
+                    "play_queued_audio did not wake after player thread finished overlay"
+                )
+        finally:
+            if not play_task.done():
+                play_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await play_task
+            player_thread.join(timeout=2.0)
+            assert not player_thread.is_alive(), "player thread did not finish"
+
+        if thread_errors:
+            raise thread_errors[0]
+        assert frames_read == [overlay_frame, SILENCE]
         assert overlay_source.cleanup_count == 1
         assert vc.play_count == 1
         assert "Playing queued audio for Alice: walkon.mp3" in caplog.text
@@ -257,11 +289,11 @@ def test_play_queued_audio_moves_and_uses_vc_play_without_music(
 
 
 # =============================================================================
-# get_music_mixer
+# mixer_for
 # =============================================================================
 
 
-def test_get_music_mixer_returns_mixer_when_connected_and_attached(
+def test_mixer_for_returns_mixer_when_connected_and_attached(
     music_ctl: MusicController,
 ) -> None:
     async def scenario() -> None:
@@ -275,7 +307,7 @@ def test_get_music_mixer_returns_mixer_when_connected_and_attached(
     music_ctl.run(scenario())
 
 
-def test_get_music_mixer_returns_none_when_voice_is_down(
+def test_mixer_for_returns_none_when_voice_is_down(
     music_ctl: MusicController,
 ) -> None:
     async def scenario() -> None:
@@ -290,7 +322,7 @@ def test_get_music_mixer_returns_none_when_voice_is_down(
     music_ctl.run(scenario())
 
 
-def test_get_music_mixer_returns_none_when_mixer_not_attached(
+def test_mixer_for_returns_none_when_mixer_not_attached(
     music_ctl: MusicController,
 ) -> None:
     async def scenario() -> None:
@@ -303,7 +335,7 @@ def test_get_music_mixer_returns_none_when_mixer_not_attached(
     music_ctl.run(scenario())
 
 
-def test_get_music_mixer_returns_none_for_non_owning_guild(
+def test_mixer_for_returns_none_for_non_owning_guild(
     music_ctl: MusicController,
 ) -> None:
     async def scenario() -> None:

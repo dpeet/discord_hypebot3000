@@ -187,6 +187,7 @@ def test_voice_down_past_restart_window_stops_and_force_disconnects(
         vc.connected = False
         vc.player_dies(ended=False)
         await wait_until(lambda: not music_ctl.music_on(guild))
+        await music_ctl.drain_restart()
 
         assert vc.is_connected_calls >= 2
         assert vc.play_count == 1
@@ -211,6 +212,7 @@ def test_kick_stops_music_without_disconnecting(
         music_ctl.unregister_vc(guild)
         vc.player_dies(ended=False)
         await wait_until(lambda: not music_ctl.music_on(guild))
+        await music_ctl.drain_restart()
 
         assert vc.play_count == 1
         assert vc.disconnect_calls == []
@@ -238,12 +240,41 @@ def test_restart_does_not_hijack_walkon_voice_client(
 
         music_vc.player_dies(ended=False)
         await wait_until(lambda: not music_ctl.music_on(guild))
+        await music_ctl.drain_restart()
 
         assert walkon_vc.play_count == 1
         assert walkon_vc.stop_count == 0
         assert walkon_vc.disconnect_calls == []
         assert walkon_vc.source is walkon_source
         assert walkon_vc.is_connected()
+        assert music_ctl.player_stop.await_count == 1
+        assert "Bot left the music voice channel" in caplog.text
+
+    with caplog.at_level(logging.INFO):
+        music_ctl.run(scenario())
+
+
+def test_restart_does_not_disconnect_idle_replacement_voice_client(
+    music_ctl: MusicController,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def scenario() -> None:
+        guild = music_ctl.guild()
+        music_vc = music_ctl.register_vc(guild, connected=True)
+        music_ctl.claim(guild)
+        music_ctl.play(music_vc)
+
+        # A new idle voice client (not playing, source is not the mixer) replaced music_vc.
+        replacement_vc = music_ctl.register_vc(guild, connected=True)
+
+        music_vc.player_dies(ended=False)
+        await wait_until(lambda: not music_ctl.music_on(guild))
+        await music_ctl.drain_restart()
+
+        assert replacement_vc.play_count == 0
+        assert replacement_vc.disconnect_calls == []
+        assert replacement_vc.is_connected()
+        assert music_ctl.voice_client(guild) is replacement_vc
         assert music_ctl.player_stop.await_count == 1
         assert "Bot left the music voice channel" in caplog.text
 
@@ -269,6 +300,7 @@ def test_quick_failure_cap_stops_music(
 
         vc.player_dies(ended=True)
         await wait_until(lambda: not music_ctl.music_on(guild))
+        await music_ctl.drain_restart()
 
         assert vc.play_count == 4
         assert vc.disconnect_calls == [True]
@@ -327,6 +359,7 @@ def test_replay_client_exception_stops_music(
         vc.fail_next_play = discord.ClientException("Not connected to voice.")
         vc.player_dies(ended=True)
         await wait_until(lambda: not music_ctl.music_on(guild))
+        await music_ctl.drain_restart()
 
         assert vc.play_count == 1
         assert vc.disconnect_calls == [True]
@@ -350,11 +383,46 @@ def test_removed_guild_stops_music(
         music_ctl.remove_guild(guild)
         vc.player_dies(ended=False)
         await wait_until(lambda: not music_ctl.music_on(guild))
+        await music_ctl.drain_restart()
 
         assert vc.play_count == 1
         assert vc.disconnect_calls == []
         assert music_ctl.player_stop.await_count == 1
         assert "a removed guild" in caplog.text
+
+    with caplog.at_level(logging.INFO):
+        music_ctl.run(scenario())
+
+
+def test_restart_while_overlay_plays_keeps_overlay_alive(
+    music_ctl: MusicController,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def scenario() -> None:
+        guild = music_ctl.guild()
+        vc = music_ctl.register_vc(guild, connected=True)
+        music_ctl.claim(guild)
+        music_ctl.play(vc)
+
+        overlay_frame = struct.pack("<h", 4_000) * (FRAME_BYTES // SAMPLE_WIDTH)
+        overlay = FakeAudioSource([overlay_frame])
+        on_done = MagicMock()
+        music_ctl.mixer.play_overlay(overlay, on_done)
+
+        # Old player dies on its thread and runs source.cleanup(); restart re-attaches the mixer.
+        vc.player_dies_from_thread(ended=False)
+        await wait_until(lambda: vc.play_count == 2)
+        await music_ctl.drain_restart()
+
+        assert vc.source is music_ctl.mixer
+        assert music_ctl.music_on(guild)
+        assert on_done.call_count == 0
+        assert overlay.cleanup_count == 0
+        assert music_ctl.mixer.read() == overlay_frame
+        assert on_done.call_count == 0
+        assert music_ctl.mixer.read() == SILENCE
+        on_done.assert_called_once()
+        assert overlay.cleanup_count == 1
 
     with caplog.at_level(logging.INFO):
         music_ctl.run(scenario())

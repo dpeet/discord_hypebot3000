@@ -419,6 +419,71 @@ def test_leave_and_join_racing_serialize_to_music_on(
     music_ctl.run(scenario())
 
 
+def test_restart_and_join_racing_serialize_to_single_mixer_attach(
+    music_ctl: MusicController,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    music_ctl.set_timing(poll=0.0, window=2.0)
+
+    async def scenario() -> None:
+        guild = music_ctl.guild()
+        connect_entered = asyncio.Event()
+        release_connect = asyncio.Event()
+        created_vcs: list[FakeVoiceClient] = []
+
+        async def _gated_connect(*_args: object, **_kwargs: object) -> FakeVoiceClient:
+            connect_entered.set()
+            await asyncio.wait_for(release_connect.wait(), 2)
+            vc = music_ctl.register_vc(guild, channel, connected=True)
+            created_vcs.append(vc)
+            return vc
+
+        channel = music_ctl.channel(10, guild=guild, connect_side_effect=_gated_connect)
+        vc1 = music_ctl.register_vc(guild, channel, connected=True)
+        music_ctl.claim(guild)
+        music_ctl.play(vc1)
+
+        # Voice drops and the player dies; restart begins polling.
+        vc1.connected = False
+        vc1.player_dies(ended=False)
+        await wait_until(lambda: vc1.is_connected_calls >= 2)
+
+        # /music join acquires music.lock and pauses mid-connect.
+        join_interaction = FakeInteraction(guild, make_member(1, guild, channel=channel))
+        join_task = asyncio.create_task(_call_music_join(join_interaction))
+        await asyncio.wait_for(connect_entered.wait(), 2)
+
+        # Voice recovers on vc1 while join holds music.lock; restart must stay blocked.
+        vc1.connected = True
+        await music_ctl.flush()
+        await music_ctl.flush()
+        assert vc1.play_count == 1
+        assert vc1.stop_count == 0
+        assert music_ctl.restart_active()
+
+        # Release join; it attaches the mixer once and the stale restart exits cleanly.
+        release_connect.set()
+        await asyncio.wait_for(join_task, timeout=2.0)
+        await music_ctl.drain_restart()
+
+        assert len(created_vcs) == 1
+        vc2 = created_vcs[0]
+        assert vc1.play_count == 1
+        assert vc1.stop_count == 0
+        assert vc2.play_count == 1
+        assert vc2.source is music_ctl.mixer
+        assert music_ctl.voice_client(guild) is vc2
+        assert music_ctl.music_on(guild)
+        assert not music_ctl.restart_active()
+        assert music_ctl.player_stop.await_count == 0
+        music_ctl.player_start.assert_awaited_once()
+        assert "Music on" in join_interaction.followup_text
+        assert "restarted it" not in caplog.text
+
+    with caplog.at_level(logging.INFO):
+        music_ctl.run(scenario())
+
+
 # =============================================================================
 # /music leave
 # =============================================================================

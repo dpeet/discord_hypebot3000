@@ -1,4 +1,8 @@
-"""Mutation harness verifying tests/ defends each music-lifecycle invariant."""
+"""Mutation harness verifying tests/ defends each listed music-lifecycle invariant.
+
+A passing run proves only that the specific invariants encoded in `MUTATIONS` are caught by
+test assertions, not that every behavior or code path is covered.
+"""
 
 from __future__ import annotations
 
@@ -13,16 +17,27 @@ from pathlib import Path
 from typing import NamedTuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-IGNORE_PATTERNS = (
-    ".venv",
-    ".git",
-    "__pycache__",
-    ".pytest_cache",
-    ".ruff_cache",
-    "data",
-    "audio",
+ROOT_IGNORE_NAMES = frozenset(
+    {
+        ".venv",
+        ".git",
+        ".env",
+        ".claude",
+        "__pycache__",
+        ".pytest_cache",
+        ".ruff_cache",
+        "data",
+        "audio",
+    }
 )
 PER_RUN_TIMEOUT_SECONDS = 60.0
+
+
+def _ignore_repo_root_entries(directory: str, names: list[str]) -> set[str]:
+    """Ignore repo-root non-code/secret entries without dropping nested dirs like tests/data/."""
+    if Path(directory).resolve() == REPO_ROOT:
+        return {name for name in names if name in ROOT_IGNORE_NAMES}
+    return set()
 
 
 class Mutation(NamedTuple):
@@ -37,7 +52,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "stop_gen_bump_removed",
         "stop_locked bumps _generation so a late after callback cannot restart; "
-        "test_stop_cancels_pending_restart",
+        "test_stop_late_after_does_not_restart_or_interfere_with_new_claim",
         "music.py",
         "self._generation += 1  # the player stop below fires an `after` that must not restart",
         "pass",
@@ -61,7 +76,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "restart_stale_gen_check_dropped",
         "_restart aborts if generation changed while polling; "
-        "test_stale_after_callback_does_not_restart_current_player",
+        "test_generation_change_while_polling_aborts_stale_restart, "
+        "test_restart_and_join_racing_serialize_to_single_mixer_attach",
         "music.py",
         "if (\n"
         "                    self.player is None\n"
@@ -94,6 +110,32 @@ MUTATIONS: list[Mutation] = [
         "            task.cancel()",
         "        if task is not None and not task.done() and task is not asyncio.current_task():\n"
         "            pass",
+    ),
+    Mutation(
+        "restart_self_cancel_guard_removed",
+        "stop_locked does not cancel itself when called from _restart; "
+        "test_voice_down_past_restart_window_stops_and_force_disconnects",
+        "music.py",
+        "if task is not None and not task.done() and task is not asyncio.current_task():",
+        "if task is not None and not task.done():",
+    ),
+    Mutation(
+        "restart_lock_removed",
+        "_restart holds self.lock to serialize with /music join and leave; "
+        "test_restart_and_join_racing_serialize_to_single_mixer_attach",
+        "music.py",
+        "            await asyncio.sleep(self.RESTART_POLL_SECONDS)\n"
+        "            async with self.lock:",
+        "            await asyncio.sleep(self.RESTART_POLL_SECONDS)\n"
+        "            async with asyncio.Lock():",
+    ),
+    Mutation(
+        "restart_leave_voice_false_dropped",
+        "_restart passes leave_voice=False so a replaced idle voice client is not disconnected; "
+        "test_restart_does_not_disconnect_idle_replacement_voice_client",
+        "music.py",
+        "await self.stop_locked(guild, leave_voice=False)",
+        "await self.stop_locked(guild)",
     ),
     Mutation(
         "restart_hijack_check_weakened",
@@ -208,9 +250,9 @@ MUTATIONS: list[Mutation] = [
         "and not vc.is_playing()",
     ),
     Mutation(
-        "get_music_mixer_connected_check_removed",
+        "mixer_for_connected_check_removed",
         "mixer_for returns None when voice is disconnected; "
-        "test_get_music_mixer_returns_none_when_voice_is_down",
+        "test_mixer_for_returns_none_when_voice_is_down",
         "music.py",
         "if vc is None or not vc.is_connected() or vc.source is not self.player.mixer:",
         "if vc is None or vc.source is not self.player.mixer:",
@@ -232,6 +274,14 @@ MUTATIONS: list[Mutation] = [
         "            # PCM (not Opus) so the mixer can sum it with the ducked music.",
         "        if False:\n"
         "            # PCM (not Opus) so the mixer can sum it with the ducked music.",
+    ),
+    Mutation(
+        "walkon_done_set_not_threadsafe",
+        "after_playback wakes the event loop threadsafely from the player thread; "
+        "test_play_queued_audio_hands_same_channel_walkon_to_mixer_overlay",
+        "hypebot3000.py",
+        "bot.loop.call_soon_threadsafe(done.set)",
+        "done.set()",
     ),
     Mutation(
         "on_guild_remove_stop_music_removed",
@@ -261,7 +311,7 @@ MUTATIONS: list[Mutation] = [
         "join_channel_verify_removed",
         "/music join verifies connected and channel after connect/move; "
         "test_join_timed_out_move_rolls_back_and_does_not_start_player, "
-        "test_join_unconnected_vc_rolls_back_and_does_not_start_player",
+        "test_failed_join_keeps_existing_music_session",
         "hypebot3000.py",
         "if not vc.is_connected() or vc.channel != channel:",
         "if False:",
@@ -340,7 +390,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "mixer_cleanup_releases_overlay",
         "MusicMixer.cleanup is a no-op so old players do not end active overlays; "
-        "test_cleanup_leaves_playing_overlay_alone",
+        "test_cleanup_leaves_playing_overlay_alone, "
+        "test_restart_while_overlay_plays_keeps_overlay_alive",
         "music.py",
         "        # one exiting after a newer player took over, "
         "so it must not end the current walk-on.\n"
@@ -348,6 +399,28 @@ MUTATIONS: list[Mutation] = [
         "        # one exiting after a newer player took over, "
         "so it must not end the current walk-on.\n"
         "        self.release_overlay()",
+    ),
+    Mutation(
+        "mixer_double_overlay_guard_removed",
+        "play_overlay rejects a second concurrent overlay with RuntimeError; "
+        "test_play_overlay_raises_while_another_overlay_is_playing",
+        "music.py",
+        '            if self._overlay is not None:\n'
+        '                raise RuntimeError("a walk-on overlay is already playing")',
+        '            if False:\n'
+        '                raise RuntimeError("a walk-on overlay is already playing")',
+    ),
+    Mutation(
+        "mixer_overlay_read_exception_unhandled",
+        "MusicMixer.read catches overlay read errors, finishes the overlay, and keeps playing; "
+        "test_overlay_read_exception_ends_overlay_and_keeps_music_playing",
+        "music.py",
+        '            try:\n'
+        '                over = overlay.read()\n'
+        '            except Exception:\n'
+        '                logger.exception("Walk-on overlay read failed")\n'
+        '                over = b""',
+        "            over = overlay.read()",
     ),
     Mutation(
         "mixer_finish_overlay_identity_removed",
@@ -374,9 +447,9 @@ MUTATIONS: list[Mutation] = [
         "pass",
     ),
     Mutation(
-        "get_music_mixer_ownership_check_removed",
+        "mixer_for_ownership_check_removed",
         "mixer_for requires guild ownership even if another guild's vc plays the mixer; "
-        "test_get_music_mixer_returns_none_for_non_owning_guild",
+        "test_mixer_for_returns_none_for_non_owning_guild",
         "music.py",
         "if self.player is None or self._guild_id != guild.id:",
         "if self.player is None:",
@@ -441,7 +514,7 @@ def main(argv: list[str] | None = None) -> int:
         shutil.copytree(
             REPO_ROOT,
             copy_root,
-            ignore=shutil.ignore_patterns(*IGNORE_PATTERNS),
+            ignore=_ignore_repo_root_entries,
         )
 
         base_rc, base_sec, base_out = _run_pytest(copy_root)
@@ -467,7 +540,7 @@ def main(argv: list[str] | None = None) -> int:
             mutated = original.replace(mutation.exact_substring, mutation.replacement, 1)
             target.write_text(mutated, encoding="utf-8")
             try:
-                rc, elapsed, _ = _run_pytest(copy_root)
+                rc, elapsed, out = _run_pytest(copy_root)
             finally:
                 target.write_text(original, encoding="utf-8")
 
@@ -475,8 +548,14 @@ def main(argv: list[str] | None = None) -> int:
                 result = "timeout"
             elif rc == 0:
                 result = "SURVIVED"
-            else:
+            elif rc == 1:
                 result = "killed"
+            else:
+                result = "error"
+                print(
+                    f"pytest error on {mutation.name} (exit {rc}):\n{out}",
+                    file=sys.stderr,
+                )
             rows.append((mutation.name, result, elapsed))
 
     name_width = max(len("mutation"), *(len(name) for name, _, _ in rows))
@@ -485,16 +564,17 @@ def main(argv: list[str] | None = None) -> int:
     for name, result, elapsed in rows:
         print(f"{name:<{name_width}}  {result:<8}  {elapsed:6.2f}s")
 
-    killed = sum(1 for _, r, _ in rows if r in ("killed", "timeout"))
-    timeouts = sum(1 for _, r, _ in rows if r == "timeout")
+    killed = sum(1 for _, r, _ in rows if r == "killed")
     survived = sum(1 for _, r, _ in rows if r == "SURVIVED")
+    errors = sum(1 for _, r, _ in rows if r == "error")
+    timeouts = sum(1 for _, r, _ in rows if r == "timeout")
     stale = sum(1 for _, r, _ in rows if r == "STALE")
     total_sec = time.monotonic() - total_start
     print(
-        f"\nSummary: {len(rows)} total, {killed} killed ({timeouts} timeout), "
-        f"{survived} survived, {stale} stale in {total_sec:.2f}s"
+        f"\nSummary: {len(rows)} total, {killed} killed, {survived} survived, "
+        f"{errors} error, {timeouts} timeout, {stale} stale in {total_sec:.2f}s"
     )
-    return 0 if survived == 0 and stale == 0 else 1
+    return 0 if survived == 0 and errors == 0 and timeouts == 0 and stale == 0 else 1
 
 
 if __name__ == "__main__":
