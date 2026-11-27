@@ -5,8 +5,8 @@ description = "Discord bot that announces voice channel joins with optional audi
 requires-python = ">=3.14"
 dependencies = [
     "aiohttp>=3.13.5",
-    # <11: 11.0.0 clients are dropped by MA 2.10.13's bundled 10.2.1 server (group_id
-    # validation error, spiked 2026-11-26). Unpin trigger: MA ships aiosendspin 11.x.
+    # <11: an 11.0.0 client rejects the UUID group ids MA 2.10.13's bundled 10.2.1 server
+    # sends and drops the connection (spiked 2026-11-26). Unpin trigger: MA ships aiosendspin 11.x.
     "aiosendspin>=10.3.0,<11",
     "davey>=0.1.5",
     "discord.py[voice]>=2.7.1",

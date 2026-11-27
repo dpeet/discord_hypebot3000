@@ -4,7 +4,7 @@
 
 ## Summary
 
-`pyproject.toml` caps `aiosendspin>=10.2.1,<11`. Music Assistant 2.10.13 bundles aiosendspin 10.2.1 as its Sendspin server, and an 11.0.0 client is disconnected right after the handshake with `Closing connection on protocol error: group/update group_id is not 43 base64url characters` (spiked against the live MA on 2026-11-26). 10.3.0 clients work.
+`pyproject.toml` caps `aiosendspin>=10.3.0,<11`. Music Assistant 2.10.13 bundles aiosendspin 10.2.1 as its Sendspin server, which sends UUID group ids; an 11.0.0 client validates them and drops the connection right after the handshake with `Closing connection on protocol error: group/update group_id is not 43 base64url characters` (spiked against the live MA on 2026-11-26). 10.3.0 clients work.
 
 ## Trigger
 

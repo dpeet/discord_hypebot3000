@@ -7,6 +7,7 @@ walk-on clips over a ducked copy of the music, so a walk-on never stops the musi
 """
 
 import asyncio
+import contextlib
 import functools
 import logging
 import secrets
@@ -115,8 +116,11 @@ class MusicMixer(discord.AudioSource):
             self._overlay = source
             self._overlay_done = on_done
 
-    def _finish_overlay(self) -> None:
+    def _finish_overlay(self, expected: discord.AudioSource | None = None) -> None:
+        """End the current overlay; with `expected`, only if that overlay is still current."""
         with self._lock:
+            if expected is not None and self._overlay is not expected:
+                return  # a cleanup already ended it and a newer walk-on took the slot
             source, on_done = self._overlay, self._overlay_done
             self._overlay = self._overlay_done = None
         if source is not None:
@@ -143,7 +147,7 @@ class MusicMixer(discord.AudioSource):
                 # audioop.add saturates on overflow instead of wrapping.
                 frame = audioop.add(frame, over, SAMPLE_WIDTH)
             else:
-                self._finish_overlay()
+                self._finish_overlay(overlay)
         return frame
 
     def is_opus(self) -> bool:
@@ -179,9 +183,11 @@ class SendspinMusicPlayer:
     def running(self) -> bool:
         return self._task is not None and not self._task.done()
 
-    def start(self) -> None:
+    async def start(self) -> None:
+        """Load credentials (raising on a broken data dir), then connect in the background."""
         if not self.running:
-            self._task = asyncio.create_task(self._run())
+            identity, store = await self._load_credentials()
+            self._task = asyncio.create_task(self._run(identity, store))
 
     async def stop(self) -> None:
         if self._task is not None:
@@ -216,17 +222,18 @@ class SendspinMusicPlayer:
             )
         return identity, store
 
-    async def _run(self) -> None:
+    async def _run(self, identity: Identity, store: FileClientPairingStore) -> None:
         try:
-            await self._run_connection_loop()
+            await self._run_connection_loop(identity, store)
         except asyncio.CancelledError:
             raise
         except Exception:
             # Otherwise the task dies silently and MA never sees the player.
             logger.exception("Sendspin player %r stopped; run /music join to retry", self.name)
 
-    async def _run_connection_loop(self) -> None:
-        identity, store = await self._load_credentials()
+    async def _run_connection_loop(
+        self, identity: Identity, store: FileClientPairingStore
+    ) -> None:
         async with ClientSession() as session:
             while True:
                 client = SendspinClient(
@@ -267,7 +274,9 @@ class SendspinMusicPlayer:
                     raise
                 except Exception as e:
                     logger.warning("Sendspin connect to %s failed: %s", self.url, e)
-                await client.disconnect()
+                # A failing goodbye on a dead socket must not end the reconnect loop.
+                with contextlib.suppress(Exception):
+                    await client.disconnect()
                 self.buffer.clear()
                 await asyncio.sleep(RECONNECT_DELAY_SECONDS)
 
@@ -306,4 +315,10 @@ class SendspinMusicPlayer:
             client.send_player_state(available=True, volume=self.volume, muted=self.muted)
         )
         self._side_tasks.add(task)
-        task.add_done_callback(self._side_tasks.discard)
+        task.add_done_callback(self._on_side_task_done)
+
+    def _on_side_task_done(self, task: asyncio.Task) -> None:
+        self._side_tasks.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            # e.g. the connection closed between MA's command and this acknowledgement.
+            logger.warning("Could not report player state to MA: %s", error)
