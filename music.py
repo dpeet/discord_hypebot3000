@@ -3,7 +3,8 @@
 Music Assistant (MA) decodes its music sources and streams plain PCM to Sendspin
 players, so the bot only ever handles plain PCM. `SendspinMusicPlayer` holds the Sendspin
 connection; `MusicMixer` is the `discord.AudioSource` that plays the buffered PCM and mixes
-walk-on clips over a ducked copy of the music, so a walk-on never stops the music stream.
+walk-on clips over a ducked copy of the music, so a walk-on never stops the music stream;
+`MusicSession` coordinates guild ownership, serialization, and automatic player restarts.
 """
 
 import asyncio
@@ -12,6 +13,7 @@ import logging
 import threading
 from collections.abc import Callable
 from pathlib import Path
+from typing import cast
 
 import audioop
 import discord
@@ -319,3 +321,189 @@ class SendspinMusicPlayer:
             client.send_player_state(available=True, volume=self.volume, muted=self.muted),
             eager_start=False,
         )
+
+
+class MusicSession:
+    """Lifecycle controller for the bot's single background-music session.
+
+    There is one Sendspin player for the whole bot, so music plays in at most one guild at a
+    time. Owns guild claim, serialization lock, AudioPlayer generation tracking, and automatic
+    restart/stop recovery. A `player` of `None` means background music is disabled.
+    """
+
+    # discord.py's AudioPlayer ends for good when voice stays down past the voice client's timeout
+    # or a frame send raises, while the connection itself keeps retrying. Wait this long for voice
+    # to come back and re-attach the mixer; past it, the bot is treated as gone and music stops.
+    RESTART_WINDOW_SECONDS = 120.0
+    RESTART_POLL_SECONDS = 2.0
+    # A player that dies again within RESTART_HEALTHY_SECONDS of a restart counts as a quick
+    # failure; past MAX_QUICK_RESTARTS of those (a source failing every frame), music stops.
+    RESTART_HEALTHY_SECONDS = 60.0
+    MAX_QUICK_RESTARTS = 3
+
+    def __init__(self, client: discord.Client, player: SendspinMusicPlayer | None) -> None:
+        self._client = client
+        self.player = player
+        self._guild_id: int | None = None
+        # Serializes /music join, /music leave and the automatic restart/stop, which all await
+        # mid-change.
+        self.lock = asyncio.Lock()
+        # Bumped whenever the mixer gets a new AudioPlayer or music stops. VoiceClient.stop()
+        # doesn't join the old player thread, which still fires its `after` later; the generation
+        # tag lets that stale callback be ignored instead of restarting (and so stopping) the
+        # healthy player.
+        self._generation = 0
+        self._restart_task: asyncio.Task | None = None
+        self._restart_generation = -1  # the player generation _restart_task is restarting
+        self._quick_restarts = 0
+        self._last_restart = float("-inf")
+
+    @property
+    def enabled(self) -> bool:
+        return self.player is not None
+
+    @property
+    def guild_id(self) -> int | None:
+        return self._guild_id
+
+    def voice_client(self, guild: discord.Guild) -> discord.VoiceClient | None:
+        """Get the bot's voice client for a guild."""
+        # We only ever open VoiceClient connections, so narrow from VoiceProtocol.
+        return cast(
+            "discord.VoiceClient | None",
+            discord.utils.get(self._client.voice_clients, guild=guild),
+        )
+
+    def mixer_for(self, guild: discord.Guild) -> MusicMixer | None:
+        """Return the mixer if music is claimed here, voice is connected and the mixer is attached.
+
+        Restart and stop paths check `vc.source` directly, because they must also see a voice
+        client that is down.
+        """
+        if self.player is None or self._guild_id != guild.id:
+            return None
+        vc = self.voice_client(guild)
+        if vc is None or not vc.is_connected() or vc.source is not self.player.mixer:
+            return None
+        return self.player.mixer
+
+    def claim(self, guild: discord.Guild) -> bool:
+        """Claim music ownership for `guild`; return whether `guild` already owned it."""
+        was_on = self._guild_id == guild.id
+        self._guild_id = guild.id
+        return was_on
+
+    def play(self, vc: discord.VoiceClient) -> None:
+        """Give the mixer a fresh AudioPlayer, tagging its `after` hook with a new generation."""
+        assert self.player is not None
+        # Runs on the event loop (join and restart both call it there); the player thread's
+        # `after` hops back to this loop.
+        loop = asyncio.get_running_loop()
+        self._generation += 1
+        self.player.buffer.clear()  # audio queued while nothing played is stale
+        vc.play(
+            self.player.mixer,
+            after=functools.partial(self._on_player_end, loop, self._generation),
+        )
+
+    async def stop(self, guild: discord.Guild) -> bool:
+        """Stop music if this guild owns it; the ownership check runs under the lock."""
+        async with self.lock:
+            if self._guild_id != guild.id:
+                return False
+            await self.stop_locked(guild)
+            return True
+
+    async def stop_locked(
+        self, guild: discord.Guild | None, *, leave_voice: bool = True
+    ) -> None:
+        """Drop the Sendspin player (MA then shows it unavailable) and, by default, leave voice."""
+        self._guild_id = None
+        self._generation += 1  # the player stop below fires an `after` that must not restart
+        self._quick_restarts, self._last_restart = 0, float("-inf")  # the budget is per session
+        task = self._restart_task
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+        if self.player is not None:
+            await self.player.stop()
+        vc = self.voice_client(guild) if guild is not None else None
+        walk_on_playing = (
+            vc is not None and vc.is_playing()
+            and (self.player is None or vc.source is not self.player.mixer)
+        )
+        if vc is not None and leave_voice and not walk_on_playing:
+            # force: a voice client mid-reconnect reports not connected but would finish
+            # reconnecting. disconnect() stops the music's AudioPlayer first.
+            await vc.disconnect(force=True)
+        if self.player is not None:
+            # Releases a walk-on handed to the mixer that no player will read any more.
+            self.player.mixer.release_overlay()
+        logger.info("Music stopped in %s", guild.name if guild is not None else "a removed guild")
+
+    def _on_player_end(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        generation: int,
+        error: Exception | None,
+    ) -> None:
+        """AudioPlayer `after` hook (player thread): restart music if this is the current player."""
+        if error:
+            logger.error("Music playback stopped with error: %s", error)
+        loop.call_soon_threadsafe(self._schedule_restart, generation)
+
+    def _schedule_restart(self, generation: int) -> None:
+        if self._guild_id is None or generation != self._generation:
+            return  # music was stopped, or this is an older player's late callback
+        task = self._restart_task
+        if task is not None and not task.done() and self._restart_generation == generation:
+            return  # already restarting this player; a task for an older one exits on its own
+        self._restart_generation = generation
+        self._restart_task = asyncio.create_task(self._restart(self._guild_id, generation))
+
+    async def _restart(self, guild_id: int, generation: int) -> None:
+        """Re-attach the mixer once voice is connected again; see RESTART_WINDOW_SECONDS."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.RESTART_WINDOW_SECONDS
+        while True:
+            await asyncio.sleep(self.RESTART_POLL_SECONDS)
+            async with self.lock:
+                if (
+                    self.player is None
+                    or self._guild_id != guild_id
+                    or generation != self._generation
+                ):
+                    return  # stopped, or restarted by /music join meanwhile
+                guild = self._client.get_guild(guild_id)
+                vc = self.voice_client(guild) if guild is not None else None
+                # discord.py drops the voice client only on a real disconnect (kick, channel
+                # deleted); its own reconnects keep it. A client whose source isn't the mixer was
+                # made since for a walk-on, so it isn't the music's to take over.
+                if vc is None or vc.source is not self.player.mixer:
+                    logger.warning("Bot left the music voice channel; stopping music")
+                    await self.stop_locked(guild, leave_voice=False)
+                    return
+                if not vc.is_connected():
+                    if loop.time() >= deadline:
+                        logger.warning(
+                            "Voice not back within %.0fs; stopping music",
+                            self.RESTART_WINDOW_SECONDS,
+                        )
+                        await self.stop_locked(guild)
+                        return
+                    continue
+                quick = loop.time() - self._last_restart < self.RESTART_HEALTHY_SECONDS
+                self._quick_restarts = self._quick_restarts + 1 if quick else 1
+                self._last_restart = loop.time()
+                if self._quick_restarts > self.MAX_QUICK_RESTARTS:
+                    logger.error("Music audio player keeps failing; stopping music")
+                    await self.stop_locked(guild)
+                    return
+                vc.stop()  # drops the dead AudioPlayer, which still reports is_playing()
+                try:
+                    self.play(vc)
+                except discord.ClientException as e:
+                    logger.error("Music restart failed (%s); stopping music", e)
+                    await self.stop_locked(guild)
+                    return
+                logger.warning("Music audio player ended unexpectedly; restarted it")
+                return

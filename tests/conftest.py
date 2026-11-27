@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock
 import discord
 import pytest
 
-from music import MusicMixer, volume_to_gain
+from music import MusicMixer, MusicSession, volume_to_gain
 from tests.fakes import FakeVoiceClient, make_channel, make_guild
 
 # Set unconditionally before any test or fixture imports hypebot3000.
@@ -69,13 +69,17 @@ class MusicController:
         _patch(monkeypatch, hb.bot, "get_guild", _get_guild)
 
     @property
+    def _session(self) -> MusicSession:
+        return cast("MusicSession", self._hb.music)
+
+    @property
     def mixer(self) -> MusicMixer:
-        assert self._hb.music_player is not None
-        return self._hb.music_player.mixer
+        assert self._session.player is not None
+        return self._session.player.mixer
 
     def feed_pcm(self, data: bytes) -> None:
-        assert self._hb.music_player is not None
-        self._hb.music_player.buffer.feed(data)
+        assert self._session.player is not None
+        self._session.player.buffer.feed(data)
 
     def guild(self, guild_id: int = 1, name: str | None = None) -> discord.Guild:
         """Return the canonical fake guild for `guild_id`, creating it on first request."""
@@ -111,11 +115,11 @@ class MusicController:
 
     def voice_client(self, guild: discord.Guild) -> FakeVoiceClient | None:
         """Return the registered `FakeVoiceClient` for `guild`, if any."""
-        return cast("FakeVoiceClient | None", self._hb.get_voice_client(guild))
+        return cast("FakeVoiceClient | None", self._session.voice_client(guild))
 
     def disable_music(self) -> None:
         """Simulate `MUSIC_SENDSPIN_URL` unset (background music disabled)."""
-        _patch(self._monkeypatch, self._hb, "music_player", None)
+        _patch(self._monkeypatch, self._hb, "music", MusicSession(self._hb.bot, None))
 
     def register_vc(
         self,
@@ -144,25 +148,23 @@ class MusicController:
 
     def mixer_for(self, guild: discord.Guild) -> MusicMixer | None:
         """Return the mixer if `guild` owns music, voice is connected, and the mixer is attached."""
-        return cast("MusicMixer | None", self._hb.get_music_mixer(guild))
+        return self._session.mixer_for(guild)
 
     def claim(self, guild: discord.Guild) -> bool:
         """Claim music ownership for `guild`; returns whether `guild` already owned it."""
-        was_on = self._hb.music_guild_id == guild.id
-        self._hb.music_guild_id = guild.id
-        return was_on
+        return self._session.claim(guild)
 
     def play(self, vc: FakeVoiceClient) -> None:
         """Attach the music mixer to `vc` with a fresh generation tag."""
-        self._hb._play_music(cast("discord.VoiceClient", vc))
+        self._session.play(cast("discord.VoiceClient", vc))
 
     async def stop(self, guild: discord.Guild) -> bool:
         """Stop music if `guild` owns it."""
-        return await asyncio.wait_for(self._hb.stop_music(guild), 2)
+        return await asyncio.wait_for(self._session.stop(guild), 2)
 
     def music_on(self, guild: discord.Guild) -> bool:
         """Return whether `guild` currently owns the music session."""
-        return self._hb.music_guild_id == guild.id
+        return self._session.guild_id == guild.id
 
     def set_timing(
         self,
@@ -173,11 +175,11 @@ class MusicController:
     ) -> None:
         """Override music-restart timing constants in one place."""
         if poll is not None:
-            _patch(self._monkeypatch, self._hb, "MUSIC_RESTART_POLL_SECONDS", poll)
+            _patch(self._monkeypatch, self._session, "RESTART_POLL_SECONDS", poll)
         if window is not None:
-            _patch(self._monkeypatch, self._hb, "MUSIC_RESTART_WINDOW_SECONDS", window)
+            _patch(self._monkeypatch, self._session, "RESTART_WINDOW_SECONDS", window)
         if healthy is not None:
-            _patch(self._monkeypatch, self._hb, "MUSIC_RESTART_HEALTHY_SECONDS", healthy)
+            _patch(self._monkeypatch, self._session, "RESTART_HEALTHY_SECONDS", healthy)
 
     async def flush(self) -> None:
         """Wait for any late player-stop callbacks, then run one `call_soon` cycle."""
@@ -191,13 +193,13 @@ class MusicController:
 
     def restart_active(self) -> bool:
         """Return whether a background restart task is currently pending."""
-        task = self._hb._music_restart_task
+        task = self._session._restart_task
         return task is not None and not task.done()
 
     async def drain_restart(self) -> None:
         """Flush scheduled callbacks, then wait for any active restart task to finish."""
         await self.flush()
-        task = self._hb._music_restart_task
+        task = self._session._restart_task
         if task is not None and not task.done():
             with contextlib.suppress(asyncio.CancelledError):
                 async with asyncio.timeout(2.0):
@@ -205,12 +207,12 @@ class MusicController:
 
     async def _cleanup_in_loop(self) -> None:
         await self.flush()
-        task = self._hb._music_restart_task
+        task = self._session._restart_task
         if task is not None and not task.done():
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await asyncio.wait_for(task, 2)
-        self._hb._music_restart_task = None
+        self._session._restart_task = None
         for task_map in (
             self._hb.queue_consumers,
             self._hb.batch_timers,
@@ -225,9 +227,9 @@ class MusicController:
         self._hb.pending_batches.clear()
         self._hb.audio_queues.clear()
         self._hb.announced_users.clear()
-        if self._hb.music_player is not None:
-            self._hb.music_player.mixer.release_overlay()
-            self._hb.music_player.buffer.clear()
+        if self._session.player is not None:
+            self._session.player.mixer.release_overlay()
+            self._session.player.buffer.clear()
 
     def run(self, coro: Coroutine[object, object, _T]) -> _T:
         """Run `coro` on a fresh event loop bound to `bot.loop`, cleaning up tasks before exit."""
@@ -235,7 +237,7 @@ class MusicController:
         async def _driver() -> _T:
             loop = asyncio.get_running_loop()
             _patch(self._monkeypatch, self._hb.bot, "loop", loop)
-            _patch(self._monkeypatch, self._hb, "_music_lock", asyncio.Lock())
+            _patch(self._monkeypatch, self._session, "lock", asyncio.Lock())
             try:
                 return await coro
             finally:
@@ -249,23 +251,18 @@ def music_ctl(monkeypatch: pytest.MonkeyPatch) -> Iterator[MusicController]:
     """Reset all music lifecycle state and patch player/timing seams for one test."""
     import hypebot3000 as hb
 
-    assert hb.music_player is not None, "MUSIC_SENDSPIN_URL must enable music_player in tests"
-    assert hasattr(hb, "MUSIC_RESTART_HEALTHY_SECONDS")
-    assert hasattr(hb, "MUSIC_MAX_QUICK_RESTARTS")
+    player = hb.music.player
+    assert player is not None, "MUSIC_SENDSPIN_URL must enable music player in tests"
 
-    _patch(monkeypatch, hb, "music_guild_id", None)
-    _patch(monkeypatch, hb, "_music_lock", asyncio.Lock())
-    _patch(monkeypatch, hb, "_music_generation", 0)
-    _patch(monkeypatch, hb, "_music_restart_task", None)
-    _patch(monkeypatch, hb, "_music_restart_generation", -1)
-    _patch(monkeypatch, hb, "_music_quick_restarts", 0)
-    _patch(monkeypatch, hb, "_music_last_restart", float("-inf"))
-
-    player = hb.music_player
     player_start = AsyncMock()
     player_stop = AsyncMock()
     _patch(monkeypatch, player, "start", player_start)
     _patch(monkeypatch, player, "stop", player_stop)
+
+    session = MusicSession(hb.bot, player)
+    assert hasattr(session, "RESTART_HEALTHY_SECONDS")
+    assert hasattr(session, "MAX_QUICK_RESTARTS")
+    _patch(monkeypatch, hb, "music", session)
 
     hb.bot._connection._voice_clients.clear()
     hb.pending_batches.clear()
@@ -284,7 +281,7 @@ def music_ctl(monkeypatch: pytest.MonkeyPatch) -> Iterator[MusicController]:
     try:
         yield ctl
     finally:
-        task = hb._music_restart_task
+        task = hb.music._restart_task
         if task is not None and not task.done():
             task.cancel()
         for task_map in (hb.queue_consumers, hb.batch_timers, hb._voice_connect_tasks):

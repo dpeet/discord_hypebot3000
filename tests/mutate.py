@@ -36,157 +36,159 @@ class Mutation(NamedTuple):
 MUTATIONS: list[Mutation] = [
     Mutation(
         "stop_gen_bump_removed",
-        "stop bumps _music_generation so a late after callback cannot restart; "
+        "stop_locked bumps _generation so a late after callback cannot restart; "
         "test_stop_cancels_pending_restart",
-        "hypebot3000.py",
-        "_music_generation += 1  # the player stop below fires an `after` that must not restart",
+        "music.py",
+        "self._generation += 1  # the player stop below fires an `after` that must not restart",
         "pass",
     ),
     Mutation(
         "play_gen_bump_removed",
-        "_play_music bumps _music_generation so stale after callbacks are ignored; "
+        "play bumps _generation so stale after callbacks are ignored; "
         "test_stale_after_callback_does_not_restart_current_player",
-        "hypebot3000.py",
-        "    _music_generation += 1\n    music_player.buffer.clear()",
-        "    music_player.buffer.clear()",
+        "music.py",
+        "        self._generation += 1\n        self.player.buffer.clear()",
+        "        self.player.buffer.clear()",
     ),
     Mutation(
         "schedule_stale_gen_check_dropped",
-        "_schedule_music_restart drops stale-generation callbacks before spawning a task; "
+        "_schedule_restart drops stale-generation callbacks before spawning a task; "
         "test_stale_after_callback_does_not_restart_current_player",
-        "hypebot3000.py",
-        "if music_guild_id is None or generation != _music_generation:",
-        "if music_guild_id is None:",
+        "music.py",
+        "if self._guild_id is None or generation != self._generation:",
+        "if self._guild_id is None:",
     ),
     Mutation(
         "restart_stale_gen_check_dropped",
-        "_restart_music aborts if generation changed while polling; "
+        "_restart aborts if generation changed while polling; "
         "test_stale_after_callback_does_not_restart_current_player",
-        "hypebot3000.py",
-        "if music_player is None or music_guild_id != guild_id or (\n"
-        "                generation != _music_generation\n"
-        "            ):",
-        "if music_player is None or music_guild_id != guild_id:",
+        "music.py",
+        "if (\n"
+        "                    self.player is None\n"
+        "                    or self._guild_id != guild_id\n"
+        "                    or generation != self._generation\n"
+        "                ):",
+        "if self.player is None or self._guild_id != guild_id:",
     ),
     Mutation(
         "same_gen_dedup_dropped",
         "same generation reported twice restarts only once; "
         "test_same_generation_reported_twice_restarts_once",
-        "hypebot3000.py",
-        "if task is not None and not task.done() and _music_restart_generation == generation:",
+        "music.py",
+        "if task is not None and not task.done() and self._restart_generation == generation:",
         "if False:",
     ),
     Mutation(
         "call_soon_threadsafe_direct",
-        "_on_music_player_end marshals from worker thread to bot.loop; "
+        "_on_player_end marshals from worker thread to the captured event loop; "
         "test_after_callback_from_worker_thread_restarts_player",
-        "hypebot3000.py",
-        "bot.loop.call_soon_threadsafe(_schedule_music_restart, generation)",
-        "_schedule_music_restart(generation)",
+        "music.py",
+        "loop.call_soon_threadsafe(self._schedule_restart, generation)",
+        "self._schedule_restart(generation)",
     ),
     Mutation(
         "restart_task_cancel_removed",
-        "_stop_music_locked cancels a pending restart task; test_stop_cancels_pending_restart",
-        "hypebot3000.py",
-        "    if task is not None and not task.done() and task is not asyncio.current_task():\n"
-        "        task.cancel()",
-        "    if task is not None and not task.done() and task is not asyncio.current_task():\n"
-        "        pass",
+        "stop_locked cancels a pending restart task; test_stop_cancels_pending_restart",
+        "music.py",
+        "        if task is not None and not task.done() and task is not asyncio.current_task():\n"
+        "            task.cancel()",
+        "        if task is not None and not task.done() and task is not asyncio.current_task():\n"
+        "            pass",
     ),
     Mutation(
         "restart_hijack_check_weakened",
-        "_restart_music refuses to hijack a voice client whose source is not the mixer; "
+        "_restart refuses to hijack a voice client whose source is not the mixer; "
         "test_restart_does_not_hijack_walkon_voice_client",
-        "hypebot3000.py",
-        "if vc is None or vc.source is not music_player.mixer:",
+        "music.py",
+        "if vc is None or vc.source is not self.player.mixer:",
         "if vc is None:",
     ),
     Mutation(
         "restart_window_deadline_removed",
-        "voice down past MUSIC_RESTART_WINDOW_SECONDS stops music; "
+        "voice down past RESTART_WINDOW_SECONDS stops music; "
         "test_voice_down_past_restart_window_stops_and_force_disconnects",
-        "hypebot3000.py",
-        "deadline = loop.time() + MUSIC_RESTART_WINDOW_SECONDS",
+        "music.py",
+        "deadline = loop.time() + self.RESTART_WINDOW_SECONDS",
         "deadline = float('inf')",
     ),
     Mutation(
         "quick_restart_cap_off_by_one",
         "three quick restarts succeed and the fourth stops music (> not >=); "
         "test_quick_failure_cap_stops_music",
-        "hypebot3000.py",
-        "if _music_quick_restarts > MUSIC_MAX_QUICK_RESTARTS:",
-        "if _music_quick_restarts >= MUSIC_MAX_QUICK_RESTARTS:",
+        "music.py",
+        "if self._quick_restarts > self.MAX_QUICK_RESTARTS:",
+        "if self._quick_restarts >= self.MAX_QUICK_RESTARTS:",
     ),
     Mutation(
         "quick_restart_cap_removed",
-        "exceeding MUSIC_MAX_QUICK_RESTARTS stops music; test_quick_failure_cap_stops_music",
-        "hypebot3000.py",
-        "if _music_quick_restarts > MUSIC_MAX_QUICK_RESTARTS:",
+        "exceeding MAX_QUICK_RESTARTS stops music; test_quick_failure_cap_stops_music",
+        "music.py",
+        "if self._quick_restarts > self.MAX_QUICK_RESTARTS:",
         "if False:",
     ),
     Mutation(
         "healthy_period_reset_broken",
-        "quick-restart counter resets after MUSIC_RESTART_HEALTHY_SECONDS; "
+        "quick-restart counter resets after RESTART_HEALTHY_SECONDS; "
         "test_quick_restart_counter_resets_after_healthy_period",
-        "hypebot3000.py",
-        "quick = loop.time() - _music_last_restart < MUSIC_RESTART_HEALTHY_SECONDS",
+        "music.py",
+        "quick = loop.time() - self._last_restart < self.RESTART_HEALTHY_SECONDS",
         "quick = True",
     ),
     Mutation(
         "replay_client_exception_unhandled",
         "ClientException during replay stops music cleanly; "
         "test_replay_client_exception_stops_music",
-        "hypebot3000.py",
+        "music.py",
         'except discord.ClientException as e:\n'
-        '                logger.error("Music restart failed (%s); stopping music", e)',
+        '                    logger.error("Music restart failed (%s); stopping music", e)',
         'except LookupError as e:\n'
-        '                logger.error("Music restart failed (%s); stopping music", e)',
+        '                    logger.error("Music restart failed (%s); stopping music", e)',
     ),
     Mutation(
         "play_buffer_clear_removed",
-        "_play_music clears stale PCM before starting AudioPlayer; "
+        "play clears stale PCM before starting AudioPlayer; "
         "test_restart_clears_stale_pcm_buffer",
-        "hypebot3000.py",
-        "music_player.buffer.clear()  # audio queued while nothing played is stale",
+        "music.py",
+        "self.player.buffer.clear()  # audio queued while nothing played is stale",
         "pass",
     ),
     Mutation(
         "stop_budget_reset_removed",
-        "_stop_music_locked resets quick-restart budget per session; "
+        "stop_locked resets quick-restart budget per session; "
         "test_quick_restart_budget_resets_per_session",
-        "hypebot3000.py",
-        '_music_quick_restarts, _music_last_restart = 0, float("-inf")'
+        "music.py",
+        'self._quick_restarts, self._last_restart = 0, float("-inf")'
         "  # the budget is per session",
         "pass",
     ),
     Mutation(
         "stop_disconnect_force_false",
-        "_stop_music_locked disconnects with force=True; "
+        "stop_locked disconnects with force=True; "
         "test_stop_force_disconnects_voice_client",
-        "hypebot3000.py",
+        "music.py",
         "await vc.disconnect(force=True)",
         "await vc.disconnect(force=False)",
     ),
     Mutation(
         "stop_release_overlay_removed",
-        "_stop_music_locked releases any pending mixer overlay; test_stop_releases_pending_overlay",
-        "hypebot3000.py",
-        "music_player.mixer.release_overlay()",
+        "stop_locked releases any pending mixer overlay; test_stop_releases_pending_overlay",
+        "music.py",
+        "self.player.mixer.release_overlay()",
         "pass",
     ),
     Mutation(
         "stop_walkon_guard_removed",
-        "_stop_music_locked does not disconnect a playing walk-on; "
+        "stop_locked does not disconnect a playing walk-on; "
         "test_stop_does_not_disconnect_playing_walkon",
-        "hypebot3000.py",
+        "music.py",
         "if vc is not None and leave_voice and not walk_on_playing:",
         "if vc is not None and leave_voice:",
     ),
     Mutation(
         "stop_player_stop_removed",
-        "_stop_music_locked stops the MA Sendspin player; test_stop_stops_music_player",
-        "hypebot3000.py",
-        "await music_player.stop()",
+        "stop_locked stops the MA Sendspin player; test_stop_stops_music_player",
+        "music.py",
+        "await self.player.stop()",
         "pass",
     ),
     Mutation(
@@ -207,11 +209,11 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "get_music_mixer_connected_check_removed",
-        "get_music_mixer returns None when voice is disconnected; "
+        "mixer_for returns None when voice is disconnected; "
         "test_get_music_mixer_returns_none_when_voice_is_down",
-        "hypebot3000.py",
-        "if vc is None or not vc.is_connected() or vc.source is not music_player.mixer:",
-        "if vc is None or vc.source is not music_player.mixer:",
+        "music.py",
+        "if vc is None or not vc.is_connected() or vc.source is not self.player.mixer:",
+        "if vc is None or vc.source is not self.player.mixer:",
     ),
     Mutation(
         "play_queued_audio_skip_channel_removed",
@@ -236,7 +238,7 @@ MUTATIONS: list[Mutation] = [
         "on_guild_remove stops music for the owning guild; "
         "test_on_guild_remove_stops_music_for_owning_guild",
         "hypebot3000.py",
-        "await stop_music(guild)  # no-op unless this guild owns the music",
+        "await music.stop(guild)  # no-op unless this guild owns the music",
         "pass",
     ),
     Mutation(
@@ -244,7 +246,7 @@ MUTATIONS: list[Mutation] = [
         "/music join refuses when another guild owns music; "
         "test_join_refused_when_another_guild_owns_music",
         "hypebot3000.py",
-        "if music_guild_id is not None and music_guild_id != guild.id:",
+        "if music.guild_id is not None and music.guild_id != guild.id:",
         "if False:",
     ),
     Mutation(
@@ -252,7 +254,7 @@ MUTATIONS: list[Mutation] = [
         "/music join refuses while a walk-on is playing; "
         "test_join_refused_while_walkon_is_playing",
         "hypebot3000.py",
-        "if vc is not None and vc.is_playing() and vc.source is not music_player.mixer:",
+        "if vc is not None and vc.is_playing() and vc.source is not player.mixer:",
         "if False:",
     ),
     Mutation(
@@ -269,28 +271,29 @@ MUTATIONS: list[Mutation] = [
         "/music join claims guild before awaiting pending pre-connect; "
         "test_join_sets_claim_before_awaiting_pending_preconnect",
         "hypebot3000.py",
-        "        music_guild_id = guild.id\n"
+        "        was_on = music.claim(guild)\n"
         "        try:\n"
         "            # A walk-on pre-connect may be mid-handshake; connecting again would raise.\n"
         "            pending = _voice_connect_tasks.pop(guild.id, None)\n"
         "            if pending is not None:\n"
         "                with contextlib.suppress(Exception, asyncio.CancelledError):\n"
         "                    await pending",
+        "        was_on = music.guild_id == guild.id\n"
         "        try:\n"
         "            # A walk-on pre-connect may be mid-handshake; connecting again would raise.\n"
         "            pending = _voice_connect_tasks.pop(guild.id, None)\n"
         "            if pending is not None:\n"
         "                with contextlib.suppress(Exception, asyncio.CancelledError):\n"
         "                    await pending\n"
-        "            music_guild_id = guild.id",
+        "            music.claim(guild)",
     ),
     Mutation(
         "join_rollback_always",
         "failed /music join preserves an existing music session; "
         "test_failed_join_keeps_existing_music_session",
         "hypebot3000.py",
-        "            if not was_on:\n                await _stop_music_locked(guild)",
-        "            if True:\n                await _stop_music_locked(guild)",
+        "            if not was_on:\n                await music.stop_locked(guild)",
+        "            if True:\n                await music.stop_locked(guild)",
     ),
     Mutation(
         "join_reattach_guard_removed",
@@ -298,38 +301,41 @@ MUTATIONS: list[Mutation] = [
         "test_rejoin_same_channel_keeps_existing_mixer_attached, "
         "test_join_in_different_channel_moves_without_reattaching_mixer",
         "hypebot3000.py",
-        "            if vc.source is not music_player.mixer:\n                _play_music(vc)",
-        "            if True:\n                _play_music(vc)",
+        "            if vc.source is not player.mixer:\n                music.play(vc)",
+        "            if True:\n                music.play(vc)",
     ),
     Mutation(
         "join_player_start_removed",
-        "/music join awaits music_player.start(); "
+        "/music join awaits player.start(); "
         "test_join_connects_attaches_mixer_starts_player_and_replies",
         "hypebot3000.py",
-        "await music_player.start()",
+        "await player.start()",
         "pass",
     ),
     Mutation(
         "leave_ownership_check_removed",
-        "stop_music checks guild ownership under _music_lock; "
+        "stop checks guild ownership under self.lock; "
         "test_leave_when_not_playing_replies_not_playing, "
         "test_delayed_leave_does_not_stop_another_guilds_music",
-        "hypebot3000.py",
-        "        if music_guild_id != guild.id:\n            return False",
-        "        if False:\n            return False",
+        "music.py",
+        "            if self._guild_id != guild.id:\n                return False",
+        "            if False:\n                return False",
     ),
     Mutation(
         "stop_music_lock_bypassed",
-        "stop_music serializes with /music join via _music_lock; "
+        "stop serializes with /music join via self.lock; "
         "test_join_and_leave_racing_serialize_to_music_off, "
         "test_leave_and_join_racing_serialize_to_music_on",
-        "hypebot3000.py",
-        'async def stop_music(guild: discord.Guild) -> bool:\n'
-        '    """Stop music if this guild owns it; the ownership check runs under the lock."""\n'
-        '    async with _music_lock:',
-        'async def stop_music(guild: discord.Guild) -> bool:\n'
-        '    """Stop music if this guild owns it; the ownership check runs under the lock."""\n'
-        '    async with contextlib.nullcontext():',
+        "music.py",
+        "        async with self.lock:\n"
+        "            if self._guild_id != guild.id:\n"
+        "                return False\n"
+        "            await self.stop_locked(guild)\n"
+        "            return True",
+        "        if self._guild_id != guild.id:\n"
+        "            return False\n"
+        "        await self.stop_locked(guild)\n"
+        "        return True",
     ),
     Mutation(
         "mixer_cleanup_releases_overlay",
@@ -361,26 +367,26 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "restart_vc_stop_removed",
-        "_restart_music calls vc.stop() to drop an aborted AudioPlayer that still reports "
+        "_restart calls vc.stop() to drop an aborted AudioPlayer that still reports "
         "is_playing(); test_player_death_restarts_once_voice_is_connected",
-        "hypebot3000.py",
+        "music.py",
         "vc.stop()  # drops the dead AudioPlayer, which still reports is_playing()",
         "pass",
     ),
     Mutation(
         "get_music_mixer_ownership_check_removed",
-        "get_music_mixer requires guild ownership even if another guild's vc plays the mixer; "
+        "mixer_for requires guild ownership even if another guild's vc plays the mixer; "
         "test_get_music_mixer_returns_none_for_non_owning_guild",
-        "hypebot3000.py",
-        "if music_player is None or music_guild_id != guild.id:",
-        "if music_player is None:",
+        "music.py",
+        "if self.player is None or self._guild_id != guild.id:",
+        "if self.player is None:",
     ),
     Mutation(
         "join_disabled_check_removed",
-        "/music join refuses without connecting when music_player is None; "
+        "/music join refuses without connecting when music.enabled is False; "
         "test_join_when_music_disabled_replies_ephemerally",
         "hypebot3000.py",
-        '    if music_player is None:\n'
+        '    if not music.enabled:\n'
         '        await interaction.response.send_message(\n'
         '            "Music is disabled (MUSIC_SENDSPIN_URL is not set).", ephemeral=True,\n'
         '        )\n'

@@ -37,8 +37,8 @@ Scope: `hypebot3000.py` L139-167 state and the functions `get_music_mixer`, `sto
 | 1 | Test scaffolding | Done |
 | 2 | Characterization tests on babed20 | Done |
 | 3 | Mutation harness, commit tests | Done |
-| 4 | Move into MusicSession | Active |
-| 5 | Verify, docs, commit | Pending |
+| 4 | Move into MusicSession | Done |
+| 5 | Verify, docs, commit | Done |
 
 ## Plan
 
@@ -69,18 +69,18 @@ Scope: `hypebot3000.py` L139-167 state and the functions `get_music_mixer`, `sto
 
 ### Phase 4: Move into MusicSession
 
-- [ ] 4.1 `MusicSession(client, player)` in `music.py`, always constructed (`player=None` means disabled): `enabled`, `guild_id`, `lock`, `mixer_for(guild)`, `claim(guild) -> was_on`, `play(vc)`, `stop(guild)` (takes the lock), `stop_locked(guild, leave_voice=)` (caller holds it); restart logic and constants move with it; loop captured with `asyncio.get_running_loop()` in `play()`
-- [ ] 4.2 Rewire `hypebot3000.py` callers to the session; join keeps its order (lock → refuse → claim → await pre-connect → connect/move → verify → play → start → rollback on any exception)
-- [ ] 4.3 Change only the fixture; test bodies stay byte-identical
+- [x] 4.1 `MusicSession(client, player)` in `music.py`, always constructed (`player=None` means disabled): `enabled`, `guild_id`, `lock`, `mixer_for(guild)`, `claim(guild) -> was_on`, `play(vc)`, `stop(guild)` (takes the lock), `stop_locked(guild, leave_voice=)` (caller holds it); restart logic and constants move with it (now `MusicSession.RESTART_WINDOW_SECONDS`, `RESTART_POLL_SECONDS`, `RESTART_HEALTHY_SECONDS`, `MAX_QUICK_RESTARTS`); loop captured with `asyncio.get_running_loop()` in `play()`
+- [x] 4.2 Rewire `hypebot3000.py` callers to the session; join keeps its order (lock → refuse → claim → await pre-connect → connect/move → verify → play → start → rollback on any exception)
+- [x] 4.3 Change only the fixture; test bodies stay byte-identical
 
 ### Phase 5: Verify, docs, commit
 
-- [ ] 5.1 `git diff` of test bodies empty; review the fixture diff and every moved line
-- [ ] 5.2 Retarget the mutation patterns to the moved code; every mutation killed
-- [ ] 5.3 `grep` confirms `hypebot3000.py` no longer defines `music_guild_id`, `_music_lock`, `_music_generation`
-- [ ] 5.4 ruff, ty, pytest, `docker compose build`
-- [ ] 5.5 Sync docs: AGENTS.MD flows 7 and 11 symbol names, `uv run pytest` and `uv run python tests/mutate.py` in Commands, tests not in the image
-- [ ] 5.6 Commit `refactor(music): move lifecycle into MusicSession`; note moved log lines now log as `music`
+- [x] 5.1 `git diff` of test bodies empty; review the fixture diff and every moved line
+- [x] 5.2 Retarget the mutation patterns to the moved code; every mutation killed
+- [x] 5.3 `grep` confirms `hypebot3000.py` no longer defines `music_guild_id`, `_music_lock`, `_music_generation`
+- [x] 5.4 ruff, ty, pytest, `docker compose build`
+- [x] 5.5 Sync docs: AGENTS.MD flows 7 and 11 symbol names, `uv run pytest` and `uv run python tests/mutate.py` in Commands, tests not in the image
+- [x] 5.6 Commit `refactor(music): move lifecycle into MusicSession`; note moved log lines now log as `music`
 
 ## Decision log
 
