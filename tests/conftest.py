@@ -45,8 +45,8 @@ def _cleanup_music_data_dir() -> Iterator[None]:
 class MusicController:
     """Stable test facade over music lifecycle operations.
 
-    Hides `hypebot3000` module globals so moving lifecycle state into `music.MusicSession`
-    only updates this fixture while test bodies stay unchanged.
+    Hides `hb.music` (the `MusicSession`) and the bot's registries behind one API, so a change
+    to how the lifecycle is wired updates this fixture while test bodies stay unchanged.
     """
 
     def __init__(

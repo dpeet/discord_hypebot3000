@@ -152,6 +152,10 @@ sudo apt install espeak
 # Run
 source .env && export DISCORD_TOKEN ANNOUNCEMENT_CHANNEL_ID AUDIO_MAPPING_PATH TTS_FALLBACK_ENABLED
 uv run python hypebot3000.py
+
+# Tests (music lifecycle; not in the Docker image)
+uv run pytest
+uv run python tests/mutate.py   # breaks each lifecycle invariant on purpose; each must fail a named test
 ```
 
 ## Commands

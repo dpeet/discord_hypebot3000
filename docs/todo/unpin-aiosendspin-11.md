@@ -17,6 +17,6 @@ docker exec music-assistant sh -c 'ls -d /app/venv/lib/python3.14/site-packages/
 ## Steps
 
 1. Change the dependency to `"aiosendspin>=11"` and delete the pin comment above it.
-2. `uv lock --upgrade-package aiosendspin`, then `uv run ruff check` and `uv run ty check` (11.0 may change the client API used in `music.py`).
+2. `uv lock --upgrade-package aiosendspin`, then `uv run ruff check`, `uv run ty check` and `uv run pytest` (11.0 may change the client API used in `music.py`; the tests mock the Sendspin player's start/stop, so only the live step below exercises the client).
 3. `docker compose up -d --build`, run `/music join`, and confirm a playlist plays, skip works, and the existing pairing still holds.
 4. Remove the aiosendspin cap line from `AGENTS.MD` Dependencies and delete this todo.

@@ -18,7 +18,7 @@ gh api repos/Rapptz/discord.py/pulls/10548 --jq '.state + " merged=" + (.merged_
 
 1. Delete the `[tool.uv.sources]` block in `pyproject.toml`.
 2. Raise the floor to that release: `"discord.py[voice]>=<release>"`.
-3. `uv lock --upgrade`, then `uvx ruff check` and `uvx ty check`.
+3. `uv lock --upgrade`, then `uvx ruff check`, `uvx ty check` and `uv run pytest` (the music tests' fake voice client models discord.py's `VoiceClient`/`AudioPlayer`; recheck it against the new `voice_client.py`/`player.py` if their behavior changed).
 4. `docker compose up -d --build` and confirm a walk-on is audible.
 5. Remove the discord.py-source line from `AGENTS.MD` Dependencies and delete this todo.
 
