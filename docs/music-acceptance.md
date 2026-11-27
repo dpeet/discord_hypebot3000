@@ -20,7 +20,7 @@ Confirms `/music join` plays Music Assistant (MA) audio into Discord with walk-o
 9. Run `/music leave` again. Expect: "Music isn't playing here."; nothing else changes.
 10. Run `/music join` while not in a voice channel. Expect: "Join a voice channel first."
 11. Start music (steps 1-2), then join a *different* voice channel in my-server with another account. Expect: no walk-on plays there and music keeps playing in the first channel; log `Skipping walk-on in <other>: music is playing in <first>`.
-12. With music playing, right-click the bot → Disconnect. Expect: within ~2 s, log `Bot left the music voice channel; stopping music`; MA shows Discord unavailable; a later `/music join` works normally.
+12. With music playing, right-click the bot → Disconnect. Expect: within a few seconds (discord.py first tries to reconnect), log `Bot left the music voice channel; stopping music`; MA shows Discord unavailable; a later `/music join` works normally.
 13. After step 12, join voice again (a normal walk-on, no music). Expect: the walk-on plays and the bot leaves ~5 s later, exactly as before this feature.
 
 ## Exploratory (timebox 10 min)
