@@ -2,6 +2,7 @@
 .git/
 .env
 audio/
+data/
 docs/
 __pycache__/
 *.pyc

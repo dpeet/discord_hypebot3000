@@ -9,5 +9,6 @@ services:
       - "host.docker.internal:host-gateway"
     volumes:
       - ./audio:/audio:ro  # Mount audio files directory
+      - ./data:/data  # Sendspin identity + Music Assistant pairing (must persist)
     labels:
       - "com.centurylinklabs.watchtower.enable=false"

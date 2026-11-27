@@ -16,7 +16,10 @@ from typing import cast
 
 import discord
 from aiohttp import web
+from discord import app_commands
 from discord.ext import commands, tasks
+
+from music import MusicMixer, SendspinMusicPlayer
 
 # Configure logging
 logging.basicConfig(
@@ -96,6 +99,17 @@ HEALTHCHECK_URL = os.getenv("HEALTHCHECK_URL", "")
 # Heartbeat ACKs arrive ~every 41s; >120s of gateway silence (≈3 missed) means we're deaf.
 HEALTHCHECK_STALE_SECONDS = 120.0
 
+# Background music: the bot registers with Music Assistant's Sendspin server as a player and
+# plays whatever MA sends into the voice channel (see music.py). Unset URL disables /music.
+MUSIC_SENDSPIN_URL = os.getenv("MUSIC_SENDSPIN_URL", "")
+MUSIC_PLAYER_NAME = os.getenv("MUSIC_PLAYER_NAME", "Discord")
+# Holds the Sendspin identity + MA pairing; must persist or MA sees a new, unpaired player.
+MUSIC_DATA_DIR = Path(os.getenv("MUSIC_DATA_DIR", "/data/sendspin"))
+# MA's 0-100 perceived-volume scale; 30 ≈ -16 dB, background level under conversation.
+MUSIC_DEFAULT_VOLUME = round(_get_float_env("MUSIC_DEFAULT_VOLUME", 30, 0, 100))
+# Linear gain applied to the music while a walk-on plays over it (0.25 ≈ -12 dB).
+MUSIC_DUCK_GAIN = _get_float_env("MUSIC_DUCK_GAIN", 0.25)
+
 # Bot setup with necessary intents
 intents = discord.Intents.default()
 intents.message_content = True
@@ -120,6 +134,18 @@ queue_consumers: dict[int, asyncio.Task] = {}
 PendingBatch = list[tuple[discord.Member, discord.VoiceChannel]]
 pending_batches: dict[tuple[int, int], PendingBatch] = {}
 batch_timers: dict[tuple[int, int], asyncio.Task] = {}
+
+# One Sendspin player for the whole bot, so music plays in at most one guild at a time.
+music_player: SendspinMusicPlayer | None = (
+    SendspinMusicPlayer(
+        MUSIC_SENDSPIN_URL, MUSIC_PLAYER_NAME, MUSIC_DATA_DIR,
+        MUSIC_DEFAULT_VOLUME, MUSIC_DUCK_GAIN,
+    )
+    if MUSIC_SENDSPIN_URL
+    else None
+)
+music_guild_id: int | None = None
+_app_commands_synced = False
 
 # Pre-connect tasks - key: guild_id -> Task that resolves to VoiceClient
 _voice_connect_tasks: dict[int, asyncio.Task] = {}
@@ -888,6 +914,16 @@ def get_voice_client(guild: discord.Guild) -> discord.VoiceClient | None:
     return cast("discord.VoiceClient | None", discord.utils.get(bot.voice_clients, guild=guild))
 
 
+def get_music_mixer(guild: discord.Guild) -> MusicMixer | None:
+    """Return the music mixer if background music is playing in this guild's voice client."""
+    if music_player is None or music_guild_id != guild.id:
+        return None
+    vc = get_voice_client(guild)
+    if vc is None or not vc.is_connected() or vc.source is not music_player.mixer:
+        return None
+    return music_player.mixer
+
+
 def ensure_queue_consumer(guild_id: int) -> None:
     """Ensure a queue and consumer task exist for a guild."""
     if guild_id not in audio_queues:
@@ -909,7 +945,8 @@ async def audio_queue_consumer(guild_id: int) -> None:
         """Disconnect after idle timeout if queue stays empty."""
         await asyncio.sleep(IDLE_DISCONNECT_SECONDS)
         vc = get_voice_client(guild)
-        if vc and vc.is_connected() and not vc.is_playing() and queue.empty():
+        music_on = get_music_mixer(guild) is not None
+        if vc and vc.is_connected() and not vc.is_playing() and queue.empty() and not music_on:
             await vc.disconnect(force=False)
             logger.debug("Disconnected from voice after idle timeout (guild %s)", guild_id)
 
@@ -1005,6 +1042,16 @@ async def play_queued_audio(
                 _cleanup_temp_audio(audio_path)
             return
 
+        # While music plays, walk-ons are mixed over it, and the bot stays in the music's channel.
+        mixer = get_music_mixer(guild)
+        if mixer is not None and vc.channel != voice_channel:
+            logger.info(
+                "Skipping walk-on in %s: music is playing in %s", voice_channel, vc.channel,
+            )
+            if cleanup:
+                _cleanup_temp_audio(audio_path)
+            return
+
         # Ensure we're in the right channel (user may have switched after pre-connect)
         if vc.channel != voice_channel:
             await vc.move_to(voice_channel)
@@ -1019,12 +1066,20 @@ async def play_queued_audio(
                 _cleanup_temp_audio(audio_path)
             bot.loop.call_soon_threadsafe(done.set)
 
-        audio_source = discord.FFmpegOpusAudio(
-            audio_path,
-            options=get_ffmpeg_options(loudnorm_measurements, skip_loudnorm, trim),
-            before_options="-loglevel error",
-        )
-        vc.play(audio_source, after=after_playback)
+        ffmpeg_options = get_ffmpeg_options(loudnorm_measurements, skip_loudnorm, trim)
+        if mixer is not None:
+            # PCM (not Opus) so the mixer can sum it with the ducked music.
+            mixer.play_overlay(
+                discord.FFmpegPCMAudio(
+                    audio_path, options=ffmpeg_options, before_options="-loglevel error",
+                ),
+                on_done=lambda: after_playback(None),
+            )
+        else:
+            audio_source = discord.FFmpegOpusAudio(
+                audio_path, options=ffmpeg_options, before_options="-loglevel error",
+            )
+            vc.play(audio_source, after=after_playback)
 
         if members:
             member_names = ", ".join(m.name for m in members)
@@ -1189,7 +1244,11 @@ async def flush_batch(guild_id: int, channel_id: int) -> None:
             connect_task.cancel()
         # Disconnect if we pre-connected but everyone left
         vc = get_voice_client(voice_channel.guild)
-        if vc and vc.is_connected() and vc.channel == voice_channel and not vc.is_playing():
+        music_on = get_music_mixer(voice_channel.guild) is not None
+        if (
+            vc and vc.is_connected() and vc.channel == voice_channel
+            and not vc.is_playing() and not music_on
+        ):
             await vc.disconnect(force=False)
             logger.debug("Disconnected pre-connect (no valid members)")
         return
@@ -1449,6 +1508,17 @@ async def on_ready() -> None:
     # Start HTTP server for test endpoints
     await start_http_server()
 
+    # on_ready can fire again after a reconnect; slash commands only need one sync.
+    global _app_commands_synced
+    if not _app_commands_synced:
+        for guild in bot.guilds:
+            await sync_app_commands(guild)
+        _app_commands_synced = True
+    logger.info(
+        "Music: %s",
+        f"Sendspin {MUSIC_SENDSPIN_URL} as {MUSIC_PLAYER_NAME!r}" if music_player else "disabled",
+    )
+
     # Start the gateway-liveness healthcheck loop (opt-in via HEALTHCHECK_URL).
     # on_ready can fire more than once (post-reconnect), so guard against double-start.
     if HEALTHCHECK_URL and not _healthcheck_ping.is_running():
@@ -1464,6 +1534,7 @@ async def on_ready() -> None:
 async def on_guild_join(guild: discord.Guild) -> None:
     """Called when the bot joins a new guild."""
     ensure_queue_consumer(guild.id)
+    await sync_app_commands(guild)
     logger.info("Joined guild %s, started audio queue consumer", guild.name)
 
 
@@ -1481,6 +1552,14 @@ async def on_voice_state_update(
     after: discord.VoiceState,
 ) -> None:
     """Handle voice state changes - announce when users join voice channels."""
+    # Bot was disconnected from voice (kicked, or channel deleted) while music was on.
+    if (
+        bot.user is not None and member.id == bot.user.id and after.channel is None
+        and music_guild_id == member.guild.id
+    ):
+        await stop_music(member.guild)
+        return
+
     # Check if member actually joined a channel (not just muted/deafened)
     if before.channel is None and after.channel is not None:
         await handle_voice_join(member, after)
@@ -1582,6 +1661,103 @@ async def handle_voice_join(
         logger.exception("Discord error announcing join: %s", e)
     except Exception as e:
         logger.exception("Unexpected error announcing join: %s", e)
+
+
+async def sync_app_commands(guild: discord.Guild) -> None:
+    """Register slash commands per guild, because guild sync is instant and global can lag."""
+    try:
+        bot.tree.copy_global_to(guild=guild)
+        await bot.tree.sync(guild=guild)
+        logger.info("Synced slash commands to %s", guild.name)
+    except discord.Forbidden:
+        logger.warning(
+            "Cannot register slash commands in %s: re-invite the bot with the "
+            "applications.commands scope", guild.name,
+        )
+    except discord.HTTPException as e:
+        logger.warning("Slash command sync failed for %s: %s", guild.name, e)
+
+
+async def stop_music(guild: discord.Guild) -> None:
+    """Drop the Sendspin player (MA then shows it unavailable) and leave voice."""
+    global music_guild_id
+    if music_player is not None:
+        await music_player.stop()
+    vc = get_voice_client(guild)
+    if vc is not None:
+        if music_player is not None and vc.source is music_player.mixer:
+            vc.stop()
+        if vc.is_connected():
+            await vc.disconnect(force=False)
+    music_guild_id = None
+    logger.info("Music stopped in %s", guild.name)
+
+
+def _log_music_stop(error: Exception | None) -> None:
+    if error:
+        logger.error("Music playback stopped with error: %s", error)
+
+
+music_commands = app_commands.Group(
+    name="music", description="Background music from Music Assistant",
+)
+
+
+@music_commands.command(name="join", description="Play Music Assistant music in your voice channel")
+async def music_join(interaction: discord.Interaction) -> None:
+    """Join the caller's voice channel and expose the MA player until /music leave."""
+    global music_guild_id
+    if music_player is None:
+        await interaction.response.send_message(
+            "Music is disabled (MUSIC_SENDSPIN_URL is not set).", ephemeral=True,
+        )
+        return
+    guild = interaction.guild
+    member = interaction.user
+    voice = member.voice if isinstance(member, discord.Member) else None
+    if guild is None or voice is None or not isinstance(voice.channel, discord.VoiceChannel):
+        await interaction.response.send_message("Join a voice channel first.", ephemeral=True)
+        return
+    if music_guild_id is not None and music_guild_id != guild.id:
+        await interaction.response.send_message(
+            "Music is already playing in another server.", ephemeral=True,
+        )
+        return
+    channel = voice.channel
+    # Connecting to voice can take a few seconds, past the 3s interaction deadline.
+    await interaction.response.defer(ephemeral=True)
+
+    vc = get_voice_client(guild)
+    if vc is None or not vc.is_connected():
+        vc = await channel.connect()
+    elif vc.channel != channel:
+        await vc.move_to(channel)
+    if vc.source is not music_player.mixer:
+        if vc.is_playing():
+            await interaction.followup.send("A walk-on is playing; try again in a few seconds.")
+            return
+        vc.play(music_player.mixer, after=_log_music_stop)
+    music_guild_id = guild.id
+    music_player.start()
+    await interaction.followup.send(
+        f"🎵 Music on in {channel.mention}. In Music Assistant or Home Assistant, play to the "
+        f"**{MUSIC_PLAYER_NAME}** player. Volume, pause and skip work from there.",
+    )
+
+
+@music_commands.command(name="leave", description="Stop the music and leave voice")
+async def music_leave(interaction: discord.Interaction) -> None:
+    """Stop background music in this guild."""
+    guild = interaction.guild
+    if guild is None or music_guild_id != guild.id:
+        await interaction.response.send_message("Music isn't playing here.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    await stop_music(guild)
+    await interaction.followup.send("🎵 Music off.")
+
+
+bot.tree.add_command(music_commands)
 
 
 @bot.command(name="config")

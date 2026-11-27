@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What This Is
 
-Discord bot that announces voice channel joins with per-user walk-on audio. Python bot (`hypebot3000.py` + `test_audio.py` CLI) using discord.py.
+Discord bot that announces voice channel joins with per-user walk-on audio. Python bot (`hypebot3000.py` + `music.py` + `test_audio.py` CLI) using discord.py. Also plays background music from Music Assistant into voice via `/music join`.
 
 ## Commands
 
@@ -26,7 +26,7 @@ docker compose down                  # Stop
 
 ## Architecture
 
-Single-file bot (`hypebot3000.py`) + CLI test tool (`test_audio.py`). Core flows:
+Bot (`hypebot3000.py`), Music Assistant player (`music.py`), and CLI test tool (`test_audio.py`). Core flows:
 
 1. **Voice Join Detection** (`on_voice_state_update` → `handle_voice_join`): Monitors voice state changes, sends embed to announcement channel, adds member to batch
 2. **Batching** (`_batch_timer` → `flush_batch`): Waits `BATCH_WINDOW_SECONDS` to collect simultaneous joins. Multiple users → batched TTS or themed intro. Single user → `play_walkon_for_user`
@@ -35,11 +35,12 @@ Single-file bot (`hypebot3000.py`) + CLI test tool (`test_audio.py`). Core flows
 5. **Themed Intro Mixing** (`mix_tts_with_theme`): Pre-mixes TTS greeting + themed background music via FFmpeg filter_complex into a temp WAV. Both streams independently loudnorm-normalized before mixing with `amix(normalize=0)`. End-aligned: TTS padded with 2s silence, delayed so it finishes when the background clip ends. Background tracks are grouped into **seasons** in `audio/themes.json` (`active` list + `seasons` map, each with per-file trim points); the intro pool is the union of tracks across active seasons. `load_theme_pool()`/`get_random_theme()` read it (falling back to legacy `audio/nfl_themes.json` when `themes.json` is absent)
 5a. **TTS Generation** (`generate_tts_audio`): Cascade of OpenAI-compatible APIs — Qwen3-TTS (sports-caster voice) → Kokoro → espeak. Shared `_generate_openai_tts()` handles both API backends
 6. **Audio Resolution** (`get_user_audio`): user mapping (random selection from list) → `get_file_trim()` for trim lookup → default audio
-7. **Audio Playback** (`queue_audio` → `audio_queue_consumer` → `play_queued_audio`): Per-guild async queue, joins voice channel, plays via FFmpeg with loudnorm + alimiter, auto-disconnects after idle
+7. **Audio Playback** (`queue_audio` → `audio_queue_consumer` → `play_queued_audio`): Per-guild async queue, joins voice channel, plays via FFmpeg with loudnorm + alimiter, auto-disconnects after idle unless music is on (`get_music_mixer`)
 7a. **Volume Normalization**: All audio normalized to `-26 LUFS` via `_loudnorm_filter()` helper (`_LOUDNORM_TARGET` constant). Two-pass (measured) for static files pre-analyzed at startup via `_warmup_loudnorm_cache()`; single-pass (estimated) for realtime-generated TTS. Themed intro mixes have both streams independently normalized before `amix(normalize=0)`, plus a final loudnorm pass at playback for consistent integrated loudness
 8. **Pronunciation Mapping** (`get_spoken_name`): Maps unpronounceable Discord usernames to speakable text for TTS
 9. **HTTP Test Endpoint** (`handle_test_audio` on port 8765): Localhost-only endpoint for `test_audio.py` CLI
 10. **Gateway Liveness Healthcheck** (`on_socket_raw_receive` → `_healthcheck_ping`): Dead-man's-switch to `HEALTHCHECK_URL`. `enable_debug_events=True` surfaces `on_socket_raw_receive`, which stamps `_last_gateway_recv` on every raw gateway message (heartbeat ACKs included, ~every 41s). A `tasks.loop` pings only when that marker is <120s old — so a gateway outage (e.g. the 2026-08-31 503 reconnect storm that silently dropped announcements) stops the pings and lets Healthchecks alert. Ungated pinging would mask the outage because the asyncio loop keeps running through a reconnect storm
+11. **Background Music** (`/music join` → `SendspinMusicPlayer` in `music.py`): The bot connects to Music Assistant's Sendspin server as a PLAYER advertising only 48 kHz stereo s16le PCM (Discord's native format), so MA resamples and the bot just re-frames MA's 25 ms chunks into 20 ms frames via `PcmBuffer`. `MusicMixer` is an endless `discord.AudioSource` (silence when MA is idle) that applies MA's volume (`(v/100)^1.5`) and mixes walk-ons over ducked music: while it is the voice client's source, `play_queued_audio` hands walk-ons to `mixer.play_overlay()` as `FFmpegPCMAudio` instead of `vc.play()`. Server timestamps are ignored (one player needs no sync); `stream/clear`/`stream/end` flush the buffer so skip is immediate. Identity + pairing persist in `MUSIC_DATA_DIR`; first start logs a pairing token to paste in MA's player setup. Slash commands sync per guild in `on_ready` (`sync_app_commands`)
 
 The bot runs on `Intents.default()` + `message_content` + `voice_states` — **no privileged `members` intent**, so `guild.members` / the member cache is largely empty. To resolve a user by name (e.g. a plain-text `@name` in `!testaudio`), use `resolve_user_id_by_name()` (reads `pronunciations.json` displayNames) then `guild.fetch_member(id)` (API, cache-independent) — NOT `guild.get_member_named()` / a `guild.members` scan, which silently miss uncached users. `ctx.message.mentions` still resolves real `<@id>` mentions from the message payload without the intent.
 
@@ -51,6 +52,7 @@ All via environment variables (see `.env.example`):
 - `DISCORD_TOKEN`, `ANNOUNCEMENT_CHANNEL_ID` (required)
 - `AUDIO_WEIGHT_CUSTOM`, `AUDIO_WEIGHT_INTRO`, `AUDIO_WEIGHT_TTS` for weighted random audio type selection (defaults: 0.50, 0.30, 0.20); legacy `AUDIO_WEIGHT_NFL` still honored as a fallback for the intro weight
 - `BATCH_WINDOW_SECONDS` (default 0.75) — how long to wait for simultaneous joins before announcing (0.1-10.0)
+- `MUSIC_SENDSPIN_URL` (optional; unset disables `/music`), `MUSIC_PLAYER_NAME` (default `Discord`), `MUSIC_DATA_DIR` (default `/data/sendspin`, a persisted volume), `MUSIC_DEFAULT_VOLUME` (0-100, default 30), `MUSIC_DUCK_GAIN` (default 0.25)
 - `HEALTHCHECK_URL` (optional) — Healthchecks.io ping URL for the gateway dead-man's-switch; unset disables the loop. Registered in the homelab's monitoring config
 - `QWEN_TTS_URL`, `QWEN_TTS_VOICE`, `QWEN_TTS_MODEL` for primary TTS (Qwen3-TTS with sports-caster voice)
 - `TTS_API_URL`, `TTS_API_VOICE`, `TTS_API_MODEL` for fallback TTS (Kokoro)
@@ -79,7 +81,9 @@ uv run python generate_tts_cache.py --url http://localhost:8880 --model kokoro -
 
 ## Dependencies
 
-- Runtime: discord.py[voice], davey (DAVE E2EE), requests (for TTS API)
+- Runtime: discord.py[voice], davey (DAVE E2EE), requests (for TTS API), aiosendspin (Music Assistant player); `audioop` comes from discord.py's `audioop-lts` dependency
+- aiosendspin is capped `<11` because 11.0.0 clients are rejected by MA 2.10.13's bundled 10.2.1 server. Unpin plan: `docs/todo/unpin-aiosendspin-11.md`
+- External service: Music Assistant with the Sendspin provider enabled (port 8927), for `/music` only
 - discord.py is sourced from a tarball of unmerged PR Rapptz/discord.py#10548 (`[tool.uv.sources]` in `pyproject.toml`), because released 2.7.1 plays silence with davey 0.2. Unpin plan: `docs/todo/unpin-discordpy-davey-pr.md`
 - System: ffmpeg (audio playback), espeak (TTS fallback)
 

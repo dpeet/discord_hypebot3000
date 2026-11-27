@@ -13,4 +13,5 @@ __pycache__/
 .ruff_cache/
 
 audio/cache
+data/
 audio/test

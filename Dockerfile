@@ -21,7 +21,7 @@ COPY pyproject.toml .python-version uv.lock ./
 RUN uv sync --no-dev --frozen
 
 # Copy application code
-COPY hypebot3000.py test_audio.py ./
+COPY hypebot3000.py music.py test_audio.py ./
 
 # Run the bot
 CMD [".venv/bin/python", "hypebot3000.py"]

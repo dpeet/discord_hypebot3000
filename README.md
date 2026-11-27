@@ -15,7 +15,8 @@ A Discord bot that announces when users join voice channels with customizable wa
 - Pronunciation mapping for unpronounceable usernames
 - Two-pass loudnorm volume normalization across all audio paths
 - Batching: simultaneous joins get a combined announcement
-- Auto-disconnect after audio playback
+- Background music from Music Assistant via `/music join`, with walk-ons mixed over ducked music
+- Auto-disconnect after audio playback (not while music is on)
 - Docker support with Watchtower protection
 
 ## How It Works
@@ -170,6 +171,27 @@ uv run python hypebot3000.py
 | `!testaudio Hello world` | Play TTS with custom text |
 | `!test` | Send a test announcement |
 | `!help` | List all commands |
+| `/music join` | Join your voice channel and play the Music Assistant player (see [Background Music](#background-music)) |
+| `/music leave` | Stop the music and leave voice |
+
+## Background Music
+
+The bot registers with [Music Assistant](https://www.music-assistant.io/) (MA) as a Sendspin player, so anything MA can play (controlled from MA or Home Assistant) plays into a Discord voice channel. MA does the decoding: the bot only receives plain PCM.
+
+**Setup**
+
+1. Enable MA's Sendspin provider (it listens on port 8927).
+2. Set `MUSIC_SENDSPIN_URL=ws://<ma-host>:8927/sendspin` in `.env`. Keep the `./data:/data` volume from `docker-compose.yml`, because it holds the bot's Sendspin identity and MA pairing; losing it makes MA see a new, unpaired player.
+3. Start the bot and run `/music join` once. The log prints a pairing token (`Music Assistant has not paired …`). In MA, open Settings → Players → **Discord** → Start setup and paste it. This is one-time.
+
+**Use**
+
+1. In a voice channel, run `/music join`. The **Discord** player appears in MA and in Home Assistant's media browser.
+2. Start any playlist on that player. Pause, skip and volume in MA or HA apply in Discord.
+3. Walk-ons still play: the music ducks under them and comes back afterwards. Walk-ons for other voice channels in the same server are skipped while music plays, so the bot doesn't drag the music away.
+4. `/music leave` stops it. While music is on, the bot stays in voice; the player is unavailable in MA otherwise.
+
+Music plays in one server at a time.
 
 ## Audio Selection
 
@@ -207,6 +229,11 @@ Pre-generated TTS cache (`audio/cache/tts_cache/`) provides instant playback for
 | `TTS_API_VOICE` | No | `af_bella` | Kokoro voice |
 | `AUDIO_PADDING_START_MS` | No | `300` | Silence before audio playback (ms) |
 | `AUDIO_PADDING_END_MS` | No | `300` | Silence after audio playback (ms) |
+| `MUSIC_SENDSPIN_URL` | No | - | MA Sendspin server, e.g. `ws://music-assistant.local:8927/sendspin`; unset disables `/music` |
+| `MUSIC_PLAYER_NAME` | No | `Discord` | Player name shown in MA / HA |
+| `MUSIC_DATA_DIR` | No | `/data/sendspin` | Sendspin identity + pairing (must persist) |
+| `MUSIC_DEFAULT_VOLUME` | No | `30` | Starting volume on MA's 0-100 scale |
+| `MUSIC_DUCK_GAIN` | No | `0.25` | Music gain while a walk-on plays |
 
 ## License
 
