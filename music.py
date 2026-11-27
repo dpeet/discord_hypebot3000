@@ -7,10 +7,8 @@ walk-on clips over a ducked copy of the music, so a walk-on never stops the musi
 """
 
 import asyncio
-import contextlib
 import functools
 import logging
-import secrets
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -22,9 +20,10 @@ from aiosendspin.client import SendspinClient
 from aiosendspin.models.core import ServerCommandPayload, StreamStartMessage
 from aiosendspin.models.player import ClientHelloPlayerSupport, SupportedAudioFormat
 from aiosendspin.models.types import AudioCodec, PlayerCommand, Roles
-from aiosendspin.noise.keys import PSK_SIZE, Identity, b64url_decode, psk_id_for
+from aiosendspin.noise.keys import Identity, b64url_decode, generate_psk, psk_id_for
 from aiosendspin.noise.pairing_token import PSKPairingToken, encode_psk_token
 from aiosendspin.noise.trust_store import FileClientPairingStore, PairingPsk
+from aiosendspin.util import create_task
 
 logger = logging.getLogger(__name__)
 
@@ -154,6 +153,12 @@ class MusicMixer(discord.AudioSource):
         return False
 
     def cleanup(self) -> None:
+        # discord.py calls this from every AudioPlayer that ever held the mixer, including an old
+        # one exiting after a newer player took over, so it must not end the current walk-on.
+        pass
+
+    def release_overlay(self) -> None:
+        """End any pending walk-on now; used when music stops and nothing will read the mixer."""
         self._finish_overlay()
 
 
@@ -177,7 +182,6 @@ class SendspinMusicPlayer:
         self.mixer.set_music_gain(volume_to_gain(self.volume, self.muted))
         self._format_ok = False
         self._task: asyncio.Task | None = None
-        self._side_tasks: set[asyncio.Task] = set()
 
     @property
     def running(self) -> bool:
@@ -211,7 +215,7 @@ class SendspinMusicPlayer:
         if not await store.list_records():
             pairing = await store.pairing_psk()
             if pairing is None:
-                psk = secrets.token_bytes(PSK_SIZE)
+                psk = generate_psk()
                 pairing = PairingPsk(psk_id=psk_id_for(psk), psk=psk)
                 await store.set_pairing_psk(pairing)
             token = encode_psk_token(PSKPairingToken(identity.peer_id, pairing.psk))
@@ -274,9 +278,7 @@ class SendspinMusicPlayer:
                     raise
                 except Exception as e:
                     logger.warning("Sendspin connect to %s failed: %s", self.url, e)
-                # A failing goodbye on a dead socket must not end the reconnect loop.
-                with contextlib.suppress(Exception):
-                    await client.disconnect()
+                await client.disconnect()
                 self.buffer.clear()
                 await asyncio.sleep(RECONNECT_DELAY_SECONDS)
 
@@ -311,14 +313,9 @@ class SendspinMusicPlayer:
             return
         self.mixer.set_music_gain(volume_to_gain(self.volume, self.muted))
         logger.info("Music volume %d%s", self.volume, " (muted)" if self.muted else "")
-        task = asyncio.create_task(
-            client.send_player_state(available=True, volume=self.volume, muted=self.muted)
+        # aiosendspin's helper keeps a reference until done and logs a failure (e.g. the
+        # connection closed before this acknowledgement went out).
+        create_task(
+            client.send_player_state(available=True, volume=self.volume, muted=self.muted),
+            eager_start=False,
         )
-        self._side_tasks.add(task)
-        task.add_done_callback(self._on_side_task_done)
-
-    def _on_side_task_done(self, task: asyncio.Task) -> None:
-        self._side_tasks.discard(task)
-        if not task.cancelled() and (error := task.exception()) is not None:
-            # e.g. the connection closed between MA's command and this acknowledgement.
-            logger.warning("Could not report player state to MA: %s", error)
