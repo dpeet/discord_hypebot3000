@@ -12,7 +12,9 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
-audio/cache
+audio/
 data/
-audio/test
 .pytest_cache/
+
+# Machine-local Claude Code permissions
+.claude/settings.local.json
