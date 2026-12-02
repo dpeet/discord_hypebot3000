@@ -1405,8 +1405,16 @@ async def handle_test_audio(request: web.Request) -> web.Response:
         return web.json_response({"status": "queued", "channel": channel_id, "text": text})
 
 
+# Set once the test HTTP server is listening, because on_ready fires again after a gateway
+# reconnect and a second bind would fail with "address in use" and abort the rest of on_ready.
+_http_runner: web.AppRunner | None = None
+
+
 async def start_http_server() -> None:
-    """Start the internal HTTP server for test endpoints."""
+    """Start the internal HTTP server for test endpoints (once per process)."""
+    global _http_runner
+    if _http_runner is not None:
+        return
     app = web.Application()
     app.router.add_get("/test-audio", handle_test_audio)
 
@@ -1414,6 +1422,7 @@ async def start_http_server() -> None:
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", TEST_AUDIO_PORT)
     await site.start()
+    _http_runner = runner
     logger.info("Test HTTP server listening on http://127.0.0.1:%d", TEST_AUDIO_PORT)
 
 

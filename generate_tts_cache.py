@@ -13,6 +13,7 @@ Defaults: --url http://localhost:8882 --model qwen3-tts --voice sports-caster
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
@@ -21,11 +22,39 @@ from pathlib import Path
 
 import requests
 
-# Import templates and pronunciation loader from the bot
-from hypebot3000 import GREETING_TEMPLATES, _compute_cache_hash, load_pronunciations
+# The bot reads pronunciations relative to AUDIO_MAPPING_PATH, whose default (/audio/...) only
+# exists inside Docker; on the host, default it to this checkout's audio/ before importing.
+os.environ.setdefault(
+    "AUDIO_MAPPING_PATH", str(Path(__file__).parent / "audio" / "audio_mapping.json")
+)
 
-AUDIO_DIR = Path(__file__).parent / "audio"
-CACHE_DIR = AUDIO_DIR / "cache" / "tts_cache"
+# Import templates, pronunciation loader and cache location from the bot, so the script reads
+# and writes exactly where the bot does.
+from hypebot3000 import (  # noqa: E402
+    GREETING_TEMPLATES,
+    TTS_CACHE_DIR,
+    _compute_cache_hash,
+    load_pronunciations,
+)
+
+CACHE_DIR = TTS_CACHE_DIR
+
+
+def existing_clips_reusable(meta_path: Path, current_hash: str, model: str, voice: str) -> bool:
+    """True only when the cache was last fully generated from the same text and voice.
+
+    Existing clips are skipped on a rerun, so without this check a changed pronunciation,
+    template, model or voice would keep old speech under a freshly stamped hash.
+    """
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (
+        meta.get("hash") == current_hash
+        and meta.get("model") == model
+        and meta.get("voice") == voice
+    )
 
 
 def generate_one(
@@ -58,6 +87,10 @@ def main() -> int:
     parser.add_argument("--model", default="qwen3-tts", help="TTS model name")
     parser.add_argument("--voice", default="sports-caster", help="TTS voice name")
     parser.add_argument("--dry-run", action="store_true", help="Show what would be generated")
+    parser.add_argument(
+        "--regenerate", action="store_true",
+        help="Overwrite an existing cache made from different text, model or voice",
+    )
     parser.add_argument("--slack-url", default="", help="Apprise Slack URL for notification")
     args = parser.parse_args()
 
@@ -86,6 +119,18 @@ def main() -> int:
         return 0
 
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    meta_path = CACHE_DIR / ".cache_meta.json"
+    current_hash = _compute_cache_hash()
+    reuse = existing_clips_reusable(meta_path, current_hash, args.model, args.voice)
+    if not reuse and meta_path.exists() and not args.regenerate:
+        # Qwen3-TTS takes ~30 s a clip, so silently overwriting a full cache costs hours.
+        print(
+            f"{meta_path} was made from different text, model or voice; existing clips would"
+            " be overwritten. Rerun with --regenerate to replace them."
+        )
+        return 2
+    if not reuse:
+        print("No reusable cache: generating every clip")
     failures = 0
     generated = 0
     skipped = 0
@@ -101,7 +146,7 @@ def main() -> int:
             text = template.format(name=name)
             out_path = user_dir / f"{i:02d}.mp3"
 
-            if out_path.exists() and out_path.stat().st_size > 0:
+            if reuse and out_path.exists() and out_path.stat().st_size > 0:
                 skipped += 1
                 print(f"[{generated}/{total}] SKIP (exists) {out_path.name}")
                 continue
@@ -115,9 +160,9 @@ def main() -> int:
 
     actual = total - skipped
 
-    # Write cache metadata
+    # Stamp the metadata only after a complete run, so a partial one stays marked stale.
     meta = {
-        "hash": _compute_cache_hash(),
+        "hash": current_hash,
         "generated": datetime.now(UTC).isoformat(),
         "model": args.model,
         "voice": args.voice,
@@ -129,9 +174,11 @@ def main() -> int:
         "failures": failures,
         "elapsed_seconds": round(elapsed),
     }
-    meta_path = CACHE_DIR / ".cache_meta.json"
-    with open(meta_path, "w", encoding="utf-8") as f:
-        json.dump(meta, f, indent=2)
+    if failures:
+        print(f"Not updating {meta_path.name}: {failures} clips failed")
+    else:
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump(meta, f, indent=2)
 
     ok = actual - failures
     print(f"\nDone in {elapsed:.0f}s: {ok}/{actual} clips generated, {skipped} skipped")

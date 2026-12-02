@@ -44,7 +44,9 @@ def main() -> int:
     url = f"{TEST_AUDIO_URL}?{urllib.parse.urlencode(params)}"
 
     try:
-        with urllib.request.urlopen(url, timeout=10) as response:
+        # The bot answers only after preparing the audio: up to 30 s for Kokoro, 10 s for the
+        # espeak fallback, plus intro mixing, so a shorter timeout gives up on working requests.
+        with urllib.request.urlopen(url, timeout=60) as response:
             data = json.loads(response.read().decode())
             if "user" in data:
                 print(f"✓ Playing walk-on audio for user {data['user']}")
