@@ -57,14 +57,16 @@ All via environment variables (see `.env.example`):
 - `AUDIO_WEIGHT_CUSTOM`, `AUDIO_WEIGHT_INTRO`, `AUDIO_WEIGHT_TTS` for weighted random audio type selection (defaults: 0.50, 0.30, 0.20); legacy `AUDIO_WEIGHT_NFL` still honored as a fallback for the intro weight
 - `BATCH_WINDOW_SECONDS` (default 0.75) — how long to wait for simultaneous joins before announcing (0.1-10.0)
 - `MUSIC_SENDSPIN_URL` (optional; unset disables `/music`), `MUSIC_PLAYER_NAME` (default `Discord`), `MUSIC_DATA_DIR` (default `/data/sendspin`, a persisted volume), `MUSIC_DEFAULT_VOLUME` (0-100, default 30), `MUSIC_DUCK_GAIN` (default 0.25)
-- `HEALTHCHECK_URL` (optional) — Healthchecks.io ping URL for the gateway dead-man's-switch; unset disables the loop. Registered in the homelab's monitoring config
+- `HEALTHCHECK_URL` (optional) — Healthchecks.io ping URL for the gateway dead-man's-switch; unset disables it
 - `QWEN_TTS_URL`, `QWEN_TTS_VOICE`, `QWEN_TTS_MODEL` for primary TTS (Qwen3-TTS with sports-caster voice)
 - `TTS_API_URL`, `TTS_API_VOICE`, `TTS_API_MODEL` for fallback TTS (Kokoro)
 - TTS cascade: Qwen3-TTS → Kokoro → espeak
-- Audio mappings in `audio/audio_mapping.json` (user ID → list of filenames in `audio/content/walkon/`)
-- File metadata in `audio/file_metadata.json` (audio-dir-relative path → `{trim}` etc.)
-- Themed intro seasons in `audio/themes.json` (`active` list + `seasons` map; tracks under `audio/content/<season>/` with trim points). Replaces the flat `audio/nfl_themes.json`, which is still read as a fallback if `themes.json` is absent
-- Pronunciation mappings in `audio/pronunciations.json` (user ID → `{displayName, pronunciation}`)
+
+Audio files and JSON maps live in `audio/`, which is gitignored and kept in a separate private checkout; example schemas live in `examples/audio/`:
+- Audio mappings in `audio/audio_mapping.json` (example: `examples/audio/audio_mapping.json`; user ID → list of filenames in `audio/content/walkon/`)
+- File metadata in `audio/file_metadata.json` (example: `examples/audio/file_metadata.json`; audio-dir-relative path → `{trim}` etc.)
+- Themed intro seasons in `audio/themes.json` (example: `examples/audio/themes.json`; `active` list + `seasons` map; tracks under `audio/content/<season>/` with trim points). Replaces the flat `audio/nfl_themes.json`, which is still read as a fallback if `themes.json` is absent
+- Pronunciation mappings in `audio/pronunciations.json` (example: `examples/audio/pronunciations.json`; user ID → `{displayName, pronunciation}`)
 
 ## TTS Pre-Generation Cache
 

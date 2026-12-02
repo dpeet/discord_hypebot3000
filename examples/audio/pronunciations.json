@@ -1,0 +1,11 @@
+{
+  "_comment": "Map Discord user IDs to pronounceable text for TTS",
+  "111111111111111111": {
+    "displayName": "zorblax",
+    "pronunciation": "zorb lax"
+  },
+  "222222222222222222": {
+    "displayName": "QWRTYxx",
+    "pronunciation": "Quirty ex ex"
+  }
+}

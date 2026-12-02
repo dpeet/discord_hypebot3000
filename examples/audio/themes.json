@@ -1,0 +1,17 @@
+{
+  "_comment": "Themed intro background music grouped into seasons. Remove a season from 'active' to disable it without deleting files. Trim is [start_sec, end_sec].",
+  "active": ["nfl", "top_gun"],
+  "seasons": {
+    "nfl": {
+      "files": [
+        {"file": "content/nfl/kickoff_theme.mp3", "trim": [0, 12]},
+        {"file": "content/nfl/halftime_fanfare.mp3", "trim": [5, 17]}
+      ]
+    },
+    "top_gun": {
+      "files": [
+        {"file": "content/top_gun/afterburner.mp3", "trim": [0, 12]}
+      ]
+    }
+  }
+}

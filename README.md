@@ -1,8 +1,21 @@
 # Hypebot3000
 
-![Hypebot3000](Hypebot3000.jpg)
+> The code in this repository was written with Claude Code (Anthropic's AI coding agent).
 
-A Discord bot that announces when users join voice channels with customizable walk-on audio.
+![Hypebot3000](Hypebot3000.png)
+
+Hypebot3000 announces people joining voice channels in a friend group's Discord server with walk-on audio, and is in daily use by that group.
+
+## How It Works
+
+When someone joins a voice channel, the bot detects the join, briefly batches simultaneous arrivals, makes a weighted pick between a custom walk-on track, a themed intro (TTS greeting mixed over background music), or plain TTS, and plays loudness-normalized audio into the channel. It can also play optional background music from Music Assistant, ducking the music underneath walk-on announcements and bringing it back afterward.
+
+## Where AI Shows Up
+
+- **Greeting voice:** AI-generated text-to-speech with a generic sports-broadcaster voice (Qwen3-TTS, falling back to Kokoro, then espeak).
+- **Walk-on songs:** Some are AI-generated and others are each person's favorite track (the songs themselves are not in this repo).
+- **Logo:** AI-generated.
+- **Code:** Written with Claude Code.
 
 ## Features
 
@@ -19,19 +32,6 @@ A Discord bot that announces when users join voice channels with customizable wa
 - Auto-disconnect after audio playback (not while music is on)
 - Docker support with Watchtower protection
 
-## How It Works
-
-Discord bots use **outbound WebSocket connections** - no inbound ports, public IP, or port forwarding needed:
-
-```
-┌─────────────────┐         ┌─────────────────────┐
-│  Bot (Docker)   │ ──────► │  Discord Gateway    │
-│                 │ WebSocket│  wss://gateway...   │
-│  No open ports  │ ◄────── │                     │
-│  needed!        │  Events │  Pushes voice joins │
-└─────────────────┘         └─────────────────────┘
-```
-
 ## Setup
 
 ### 1. Create a Discord Bot
@@ -39,11 +39,10 @@ Discord bots use **outbound WebSocket connections** - no inbound ports, public I
 1. Go to [Discord Developer Portal](https://discord.com/developers/applications)
 2. Click **New Application** → Name it → Create
 3. Go to **Bot** → Click **Reset Token** → Copy the token
-4. Enable these **Privileged Gateway Intents**:
+4. Enable **Privileged Gateway Intents**:
    - Message Content Intent
-   - Server Members Intent (optional, for member count)
 5. Go to **OAuth2** → **URL Generator**:
-   - Scopes: `bot`
+   - Scopes: `bot`, `applications.commands` (needed for `/music`)
    - Permissions: `Send Messages`, `Embed Links`, `Connect`, `Speak`
 6. Copy the generated URL and invite the bot to your server
 
@@ -66,51 +65,57 @@ AUDIO_MAPPING_PATH=/audio/audio_mapping.json
 TTS_FALLBACK_ENABLED=true
 ```
 
-### 4. Set Up Audio (Optional)
+### 4. Set Up Audio and Data Directories
+
+Run this **before** `docker compose up` (Docker creates missing bind-mount source directories owned by `root`, so `audio/` and `data/` must exist first):
+
+```bash
+mkdir -p audio data && cp examples/audio/*.json audio/
+```
+
+Create subdirectories for your audio files—walk-on tracks go under `audio/content/walkon/` and themed intro tracks go under `audio/content/<season>/`:
 
 ```bash
 mkdir -p audio/content/walkon audio/content/nfl audio/content/top_gun
-cp audio_mapping.json.example audio/audio_mapping.json
 ```
 
-Edit `audio/audio_mapping.json`:
-```json
-{
-  "123456789012345678": ["content/walkon/entrance1.mp3", "content/walkon/entrance2.mp3"],
-  "987654321098765432": ["content/walkon/dramatic.mp3"]
-}
-```
+The `audio/` directory is gitignored (kept separate from the code repo). `examples/audio/` provides starter files for each JSON map:
 
-- Values are lists of filenames (relative to `audio/` dir) for random selection
-- Audio type is chosen by weighted random: custom (50%), themed intro (30%), plain TTS (20%)
-- Users without custom audio get proportional intro/TTS split
-- File trim points (optional) are in `audio/file_metadata.json`
-
-Get user IDs: Right-click user in Discord → **Copy User ID**
-
-Place walk-on audio files in `audio/content/walkon/` and intro background tracks under `audio/content/<season>/` (e.g. `content/nfl/`, `content/top_gun/`).
-
-Intro background music is organized into **seasons** in `audio/themes.json`. `active` lists which seasons load (their tracks are pooled); each season's `files` are its tracks. Trim is `[start_sec, end_sec]` for the ~12s bed mixed under the greeting.
-```json
-{
-  "active": ["nfl", "top_gun"],
-  "seasons": {
-    "nfl":     {"files": [{"file": "content/nfl/ESPN Monday Night Football.mp3", "trim": [0, 12]}]},
-    "top_gun": {"files": [{"file": "content/top_gun/Danger Zone.m4a", "trim": [0, 12]}]}
+- `audio/audio_mapping.json` — maps Discord user IDs to lists of walk-on filenames (relative to `audio/`) for random selection:
+  ```json
+  {
+    "123456789012345678": ["content/walkon/entrance1.mp3", "content/walkon/entrance2.mp3"],
+    "987654321098765432": ["content/walkon/dramatic.mp3"]
   }
-}
-```
-Turn a season off by removing it from `active` (its files stay on disk). If `themes.json` is absent, the bot falls back to the legacy flat `audio/nfl_themes.json`.
+  ```
+  Get user IDs: Right-click user in Discord → **Copy User ID**.
+- `audio/file_metadata.json` — optional per-file `[start_sec, end_sec]` trim points keyed by path relative to `audio/`.
+- `audio/themes.json` — intro background music organized into **seasons**. `active` lists which seasons load (their tracks are pooled); each season's `files` are its tracks with `[start_sec, end_sec]` trim points for the ~12s bed mixed under the greeting:
+  ```json
+  {
+    "active": ["nfl", "top_gun"],
+    "seasons": {
+      "nfl": {
+        "files": [
+          {"file": "content/nfl/kickoff_theme.mp3", "trim": [0, 12]},
+          {"file": "content/nfl/halftime_fanfare.mp3", "trim": [5, 17]}
+        ]
+      },
+      "top_gun": {
+        "files": [
+          {"file": "content/top_gun/afterburner.mp3", "trim": [0, 12]}
+        ]
+      }
+    }
+  }
+  ```
+  Turn a season off by removing it from `active` (its files stay on disk). If `themes.json` is absent, the bot falls back to the legacy flat `audio/nfl_themes.json`.
+- `audio/pronunciations.json` — optional pronunciation overrides for TTS (see below).
 
 ### 5. Set Up Pronunciations (Optional)
 
-For usernames that TTS can't pronounce well (e.g., `zorblax`, `QWRTYxx`), create a pronunciation mapping:
+For usernames that TTS can't pronounce well (e.g., `zorblax`, `QWRTYxx`), edit `audio/pronunciations.json` (copied from `examples/audio/pronunciations.json`):
 
-```bash
-# Create pronunciations.json in audio directory
-```
-
-Edit `audio/pronunciations.json`:
 ```json
 {
   "_comment": "Map Discord user IDs to pronounceable text for TTS",
@@ -125,11 +130,13 @@ Edit `audio/pronunciations.json`:
 }
 ```
 
-The bot will use the `pronunciation` value instead of the display name when generating TTS greetings.
+The bot uses the `pronunciation` value instead of the display name when generating TTS greetings.
 
 ## Running
 
 ### Docker (Recommended)
+
+Make sure `audio/` and `data/` already exist (`mkdir -p audio data`) before starting:
 
 ```bash
 docker compose up -d --build    # Start
@@ -146,11 +153,13 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 # Install dependencies
 uv sync
 
-# Install espeak for TTS (Linux)
-sudo apt install espeak
+# Install FFmpeg (audio playback) and espeak (TTS fallback) on Linux
+sudo apt install ffmpeg espeak
 
-# Run
-source .env && export DISCORD_TOKEN ANNOUNCEMENT_CHANNEL_ID AUDIO_MAPPING_PATH TTS_FALLBACK_ENABLED
+# Run (point AUDIO_MAPPING_PATH at this checkout's audio/ directory, since /audio/... only exists inside Docker)
+set -a && source .env && set +a
+export AUDIO_MAPPING_PATH="$PWD/audio/audio_mapping.json"
+# If using /music locally, also override MUSIC_DATA_DIR="$PWD/data/sendspin"
 uv run python hypebot3000.py
 
 # Tests (music lifecycle; not in the Docker image)
@@ -168,10 +177,11 @@ uv run python tests/mutate.py   # breaks each lifecycle invariant on purpose; ea
 | `!testaudio [@user]` | Play walk-on audio (weighted random: custom/intro/TTS) |
 | `!testaudio music [@user]` | Force play custom audio file |
 | `!testaudio intro [@user]` | Force play themed intro (TTS + background music); `nfl` accepted as alias |
+| `!testaudio intro <song> [@user]` | Force play a specific track mixed with a greeting (for tuning trims) |
 | `!testaudio tts [@user]` | Force play plain TTS greeting |
 | `!testaudio file <name>` | Play a specific audio file (trimmed if metadata exists) |
 | `!testaudio file <name> full` | Play full file (skip trim) |
-| `!testaudio list` | List all users and their audio files |
+| `!testaudio list [@user]` | List all users (or one user) and their configured audio files |
 | `!testaudio Hello world` | Play TTS with custom text |
 | `!test` | Send a test announcement |
 | `!help` | List all commands |
@@ -205,7 +215,7 @@ Audio type is chosen by weighted random (`AUDIO_WEIGHT_*` env vars):
 2. **Intro** (30%): TTS greeting mixed over themed background music (seasons in `audio/themes.json`)
 3. **TTS** (20%): Plain TTS greeting
 
-Fallback chain within each type: custom audio → themed intro → plain TTS → silent.
+Users without custom audio get a proportional intro/TTS split. Fallback chain within each type: custom audio → themed intro → plain TTS → silent.
 
 TTS cascade: Qwen3-TTS (sports-caster voice) → Kokoro → espeak.
 
@@ -225,6 +235,7 @@ Pre-generated TTS cache (`audio/cache/tts_cache/`) provides instant playback for
 | `AUDIO_WEIGHT_INTRO` | No | `0.30` | Weight for themed intro (TTS + background); legacy `AUDIO_WEIGHT_NFL` honored as fallback |
 | `AUDIO_WEIGHT_TTS` | No | `0.20` | Weight for plain TTS greeting |
 | `BATCH_WINDOW_SECONDS` | No | `0.75` | Wait for simultaneous joins (0.1-10.0s) |
+| `HEALTHCHECK_URL` | No | - | Healthchecks.io ping URL for the gateway dead-man's-switch; unset disables it |
 | `QWEN_TTS_URL` | No | - | Qwen3-TTS API URL (primary TTS) |
 | `QWEN_TTS_MODEL` | No | `qwen3-tts` | Qwen3-TTS model name |
 | `QWEN_TTS_VOICE` | No | `sports-caster` | Qwen3-TTS voice |

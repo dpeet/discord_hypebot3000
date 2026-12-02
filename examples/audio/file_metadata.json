@@ -1,0 +1,9 @@
+{
+  "_comment": "Optional per-file trim points [start_sec, end_sec]. Keys are paths relative to audio/.",
+  "content/walkon/entrance1.mp3": {
+    "trim": [12, 24]
+  },
+  "content/walkon/dramatic.mp3": {
+    "trim": [0, 10]
+  }
+}
