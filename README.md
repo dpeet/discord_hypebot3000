@@ -1,7 +1,5 @@
 # Hypebot3000
 
-> The code in this repository was written with Claude Code (Anthropic's AI coding agent).
-
 ![Hypebot3000](Hypebot3000.png)
 
 Hypebot3000 announces people joining voice channels in a friend group's Discord server with walk-on audio, and is in daily use by that group.
@@ -10,27 +8,20 @@ Hypebot3000 announces people joining voice channels in a friend group's Discord 
 
 When someone joins a voice channel, the bot detects the join, briefly batches simultaneous arrivals, makes a weighted pick between a custom walk-on track, a themed intro (TTS greeting mixed over background music), or plain TTS, and plays loudness-normalized audio into the channel. It can also play optional background music from Music Assistant, ducking the music underneath walk-on announcements and bringing it back afterward.
 
-## Where AI Shows Up
-
-- **Greeting voice:** AI-generated text-to-speech with a generic sports-broadcaster voice. Greetings are pre-generated offline with Qwen3-TTS, which is too slow for live use on CPU; anything not in that cache is spoken live by Kokoro, with espeak as a last resort.
-- **Walk-on songs:** Some are AI-generated and others are each person's favorite track (the songs themselves are not in this repo).
-- **Logo:** AI-generated.
-- **Code:** Written with Claude Code.
-
 ## Features
 
 - Announces voice channel joins with embedded messages
 - Per-user custom walk-on audio via JSON mapping
-- Themed intro mixing: TTS greeting over background music via FFmpeg, organized into swappable seasons (NFL, Top Gun, …)
+- Themed intro mixing: TTS greeting over background music via FFmpeg, organized into swappable "seasons" (NFL, Top Gun, …)
 - TTS: pre-generated Qwen3-TTS greetings (sports-caster voice), with live Kokoro → espeak for cache misses
 - Pre-generated TTS cache for instant playback (Qwen3-TTS is slow on CPU)
 - Weighted random audio type selection (custom/intro/TTS)
 - Pronunciation mapping for unpronounceable usernames
 - Two-pass loudnorm volume normalization across all audio paths
-- Batching: simultaneous joins get a combined announcement
+- Batching: simultaneous joins get a combined announcement (which happens more than you would think!)
 - Background music from Music Assistant via `/music join`, with walk-ons mixed over ducked music
 - Auto-disconnect after audio playback (not while music is on)
-- Docker support with Watchtower protection
+- Docker
 
 ## Setup
 
@@ -58,6 +49,7 @@ cp .env.example .env
 ```
 
 Edit `.env`:
+
 ```bash
 DISCORD_TOKEN=your_bot_token_here
 ANNOUNCEMENT_CHANNEL_ID=your_text_channel_id
@@ -169,24 +161,26 @@ uv run python tests/mutate.py   # breaks each lifecycle invariant on purpose; ea
 
 ## Commands
 
-| Command | Description |
-|---------|-------------|
-| `!status` | Bot status and latency |
-| `!config` | Current configuration |
-| `!myaudio` | Check your walk-on audio and weighted percentages |
-| `!testaudio [@user]` | Play walk-on audio (weighted random: custom/intro/TTS) |
-| `!testaudio music [@user]` | Force play custom audio file |
-| `!testaudio intro [@user]` | Force play themed intro (TTS + background music); `nfl` accepted as alias |
-| `!testaudio intro <song> [@user]` | Force play a specific track mixed with a greeting (for tuning trims) |
-| `!testaudio tts [@user]` | Force play plain TTS greeting |
-| `!testaudio file <name>` | Play a specific audio file (trimmed if metadata exists) |
-| `!testaudio file <name> full` | Play full file (skip trim) |
-| `!testaudio list [@user]` | List all users (or one user) and their configured audio files |
-| `!testaudio Hello world` | Play TTS with custom text |
-| `!test` | Send a test announcement |
-| `!help` | List all commands |
-| `/music join` | Join your voice channel and play the Music Assistant player (see [Background Music](#background-music)) |
-| `/music leave` | Stop the music and leave voice |
+
+| Command                                                                                             | Description                                                                                             |
+| --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `!status`                                                                                           | Bot status and latency                                                                                  |
+| `!config`                                                                                           | Current configuration                                                                                   |
+| `!myaudio`                                                                                          | Check your walk-on audio and weighted percentages                                                       |
+| `!testaudio [@user]`                                                                                | Play walk-on audio (weighted random: custom/intro/TTS)                                                  |
+| `!testaudio music [@user]`                                                                          | Force play custom audio file                                                                            |
+| `!testaudio intro [@user]`                                                                          | Force play themed intro (TTS + background music); `nfl` accepted as alias                               |
+| `!testaudio intro <song> [@user]` | Force play a specific track mixed with a greeting (for tuning trims)                                    |
+| `!testaudio tts [@user]`                                                                            | Force play plain TTS greeting                                                                           |
+| `!testaudio file <name>`          | Play a specific audio file (trimmed if metadata exists)                                                 |
+| `!testaudio file <name> full`     | Play full file (skip trim)                                                                              |
+| `!testaudio list [@user]`                                                                           | List all users (or one user) and their configured audio files                                           |
+| `!testaudio Hello world`                                                                            | Play TTS with custom text                                                                               |
+| `!test`                                                                                             | Send a test announcement                                                                                |
+| `!help`                                                                                             | List all commands                                                                                       |
+| `/music join`                                                                                       | Join your voice channel and play the Music Assistant player (see [Background Music](#background-music)) |
+| `/music leave`                                                                                      | Stop the music and leave voice                                                                          |
+
 
 ## Background Music
 
@@ -223,32 +217,36 @@ Pre-generated TTS cache (`audio/cache/tts_cache/`) provides instant playback for
 
 ## Configuration Reference
 
-| Variable | Required | Default | Description |
-|----------|----------|---------|-------------|
-| `DISCORD_TOKEN` | Yes | - | Bot token from Discord Developer Portal |
-| `ANNOUNCEMENT_CHANNEL_ID` | Yes | - | Text channel ID for announcements |
-| `AUDIO_MAPPING_PATH` | No | `/audio/audio_mapping.json` | Path to user→audio mapping |
-| `TTS_FALLBACK_ENABLED` | No | `true` | Enable TTS fallback |
-| `TEXT_ANNOUNCEMENTS_ENABLED` | No | `true` | Enable text embed announcements |
-| `AUDIO_WEIGHT_CUSTOM` | No | `0.50` | Weight for custom walk-on music |
-| `AUDIO_WEIGHT_INTRO` | No | `0.30` | Weight for themed intro (TTS + background); legacy `AUDIO_WEIGHT_NFL` honored as fallback |
-| `AUDIO_WEIGHT_TTS` | No | `0.20` | Weight for plain TTS greeting |
-| `BATCH_WINDOW_SECONDS` | No | `0.75` | Wait for simultaneous joins (0.1-10.0s) |
-| `HEALTHCHECK_URL` | No | - | Healthchecks.io ping URL for the gateway dead-man's-switch; unset disables it |
-| `QWEN_TTS_URL` | No | - | Qwen3-TTS server the cache was generated with; only logged at startup (`generate_tts_cache.py` takes `--url`) |
-| `QWEN_TTS_MODEL` | No | `qwen3-tts` | Qwen3-TTS model name; only logged at startup |
-| `QWEN_TTS_VOICE` | No | `sports-caster` | Qwen3-TTS voice; only logged at startup |
-| `TTS_API_URL` | No | - | Kokoro TTS API URL (live TTS for cache misses) |
-| `TTS_API_MODEL` | No | `kokoro` | Kokoro model name |
-| `TTS_API_VOICE` | No | `af_bella` | Kokoro voice |
-| `AUDIO_PADDING_START_MS` | No | `300` | Silence before audio playback (ms) |
-| `AUDIO_PADDING_END_MS` | No | `300` | Silence after audio playback (ms) |
-| `MUSIC_SENDSPIN_URL` | No | - | MA Sendspin server, e.g. `ws://music-assistant.local:8927/sendspin`; unset disables `/music` |
-| `MUSIC_PLAYER_NAME` | No | `Discord` | Player name shown in MA / HA |
-| `MUSIC_DATA_DIR` | No | `/data/sendspin` | Sendspin identity + pairing (must persist) |
-| `MUSIC_DEFAULT_VOLUME` | No | `30` | Starting volume on MA's 0-100 scale |
-| `MUSIC_DUCK_GAIN` | No | `0.25` | Music gain while a walk-on plays |
+
+| Variable                     | Required | Default                     | Description                                                                                                   |
+| ---------------------------- | -------- | --------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `DISCORD_TOKEN`              | Yes      | -                           | Bot token from Discord Developer Portal                                                                       |
+| `ANNOUNCEMENT_CHANNEL_ID`    | Yes      | -                           | Text channel ID for announcements                                                                             |
+| `AUDIO_MAPPING_PATH`         | No       | `/audio/audio_mapping.json` | Path to user→audio mapping                                                                                    |
+| `TTS_FALLBACK_ENABLED`       | No       | `true`                      | Enable TTS fallback                                                                                           |
+| `TEXT_ANNOUNCEMENTS_ENABLED` | No       | `true`                      | Enable text embed announcements                                                                               |
+| `AUDIO_WEIGHT_CUSTOM`        | No       | `0.50`                      | Weight for custom walk-on music                                                                               |
+| `AUDIO_WEIGHT_INTRO`         | No       | `0.30`                      | Weight for themed intro (TTS + background); legacy `AUDIO_WEIGHT_NFL` honored as fallback                     |
+| `AUDIO_WEIGHT_TTS`           | No       | `0.20`                      | Weight for plain TTS greeting                                                                                 |
+| `BATCH_WINDOW_SECONDS`       | No       | `0.75`                      | Wait for simultaneous joins (0.1-10.0s)                                                                       |
+| `HEALTHCHECK_URL`            | No       | -                           | Healthchecks.io ping URL for the gateway dead-man's-switch; unset disables it                                 |
+| `QWEN_TTS_URL`               | No       | -                           | Qwen3-TTS server the cache was generated with; only logged at startup (`generate_tts_cache.py` takes `--url`) |
+| `QWEN_TTS_MODEL`             | No       | `qwen3-tts`                 | Qwen3-TTS model name; only logged at startup                                                                  |
+| `QWEN_TTS_VOICE`             | No       | `sports-caster`             | Qwen3-TTS voice; only logged at startup                                                                       |
+| `TTS_API_URL`                | No       | -                           | Kokoro TTS API URL (live TTS for cache misses)                                                                |
+| `TTS_API_MODEL`              | No       | `kokoro`                    | Kokoro model name                                                                                             |
+| `TTS_API_VOICE`              | No       | `af_bella`                  | Kokoro voice                                                                                                  |
+| `AUDIO_PADDING_START_MS`     | No       | `300`                       | Silence before audio playback (ms)                                                                            |
+| `AUDIO_PADDING_END_MS`       | No       | `300`                       | Silence after audio playback (ms)                                                                             |
+| `MUSIC_SENDSPIN_URL`         | No       | -                           | MA Sendspin server, e.g. `ws://music-assistant.local:8927/sendspin`; unset disables `/music`                  |
+| `MUSIC_PLAYER_NAME`          | No       | `Discord`                   | Player name shown in MA / HA                                                                                  |
+| `MUSIC_DATA_DIR`             | No       | `/data/sendspin`            | Sendspin identity + pairing (must persist)                                                                    |
+| `MUSIC_DEFAULT_VOLUME`       | No       | `30`                        | Starting volume on MA's 0-100 scale                                                                           |
+| `MUSIC_DUCK_GAIN`            | No       | `0.25`                      | Music gain while a walk-on plays                                                                              |
+
 
 ## License
 
 MIT
+
+> The code in this repository was written with Claude Code
