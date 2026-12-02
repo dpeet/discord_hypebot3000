@@ -866,12 +866,15 @@ async def _generate_espeak_audio(text: str) -> str | None:
     os.close(fd)
 
     try:
+        # Text goes in on stdin, never argv, because Discord users choose it and espeak would
+        # parse a leading "-" as an option (e.g. -f<path> reads any file into voice).
         proc = await asyncio.create_subprocess_exec(
-            "espeak", "-w", temp_path, "-s", "150", text,
+            "espeak", "--stdin", "-w", temp_path, "-s", "150",
+            stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=10)
+        _, stderr = await asyncio.wait_for(proc.communicate(text.encode()), timeout=10)
 
         if proc.returncode != 0:
             logger.error("espeak failed: %s", stderr.decode(errors="replace"))
