@@ -228,7 +228,6 @@ Pre-generated TTS cache (`audio/cache/tts_cache/`) provides instant playback for
 | `DISCORD_TOKEN` | Yes | - | Bot token from Discord Developer Portal |
 | `ANNOUNCEMENT_CHANNEL_ID` | Yes | - | Text channel ID for announcements |
 | `AUDIO_MAPPING_PATH` | No | `/audio/audio_mapping.json` | Path to user→audio mapping |
-| `DEFAULT_WALKON_AUDIO` | No | - | Default audio for unmapped users |
 | `TTS_FALLBACK_ENABLED` | No | `true` | Enable TTS fallback |
 | `TEXT_ANNOUNCEMENTS_ENABLED` | No | `true` | Enable text embed announcements |
 | `AUDIO_WEIGHT_CUSTOM` | No | `0.50` | Weight for custom walk-on music |

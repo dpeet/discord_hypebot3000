@@ -44,7 +44,6 @@ def get_int_env(name: str) -> int | None:
 # Configuration from environment
 ANNOUNCEMENT_CHANNEL_ID = get_int_env("ANNOUNCEMENT_CHANNEL_ID")
 AUDIO_MAPPING_PATH = os.getenv("AUDIO_MAPPING_PATH", "/audio/audio_mapping.json")
-DEFAULT_WALKON_AUDIO = os.getenv("DEFAULT_WALKON_AUDIO")
 TTS_FALLBACK_ENABLED = os.getenv("TTS_FALLBACK_ENABLED", "true").lower() in ("true", "1", "yes")
 
 # Qwen3-TTS with custom voice (primary TTS — sports-caster announcer)
@@ -781,8 +780,8 @@ def user_has_custom_audio(user_id: int) -> bool:
 def get_user_audio(user_id: int) -> tuple[str, list[float] | None] | None:
     """Get audio file path for a user, with random selection from mapped files.
 
-    Returns (path, trim_or_None) for a random valid audio file,
-    or (default_path, None), or None if no audio is available.
+    Returns (path, trim_or_None) for a random valid audio file, or None if the user has
+    no existing mapped files.
     """
     mapping = load_audio_mapping()
     audio_files = mapping.get(str(user_id))
@@ -798,13 +797,6 @@ def get_user_audio(user_id: int) -> tuple[str, list[float] | None] | None:
             return (path, get_file_trim(path))
         else:
             logger.warning("No valid audio files found for user %s", user_id)
-
-    # Fall back to default
-    if DEFAULT_WALKON_AUDIO:
-        default_path = Path(DEFAULT_WALKON_AUDIO)
-        if default_path.exists():
-            return (str(default_path), None)
-        logger.warning("Default audio file not found: %s", DEFAULT_WALKON_AUDIO)
 
     return None
 
@@ -1771,17 +1763,6 @@ async def config_command(ctx: commands.Context) -> None:
     embed.add_field(
         name="Audio Mapping",
         value=f"`{AUDIO_MAPPING_PATH}`\n{mapping_status}",
-        inline=False,
-    )
-
-    # Check default audio
-    if DEFAULT_WALKON_AUDIO and Path(DEFAULT_WALKON_AUDIO).exists():  # noqa: ASYNC240
-        default_status = f"✓ `{DEFAULT_WALKON_AUDIO}`"
-    else:
-        default_status = "❌ Not configured"
-    embed.add_field(
-        name="Default Walk-on Audio",
-        value=default_status,
         inline=False,
     )
 
