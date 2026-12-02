@@ -19,7 +19,7 @@ uvx ruff check --fix                 # Auto-fix
 uvx ty check                         # Type checking
 
 # Tests (not in the Docker image)
-uv run pytest                        # Music lifecycle suite in tests/
+uv run pytest                        # Music lifecycle suite, plus espeak, test HTTP server and TTS cache script tests
 uv run python tests/mutate.py        # Mutation check: each lifecycle invariant must fail a test
 
 # Docker (production)
@@ -93,6 +93,10 @@ uv run python generate_tts_cache.py --url http://localhost:8880 --model kokoro -
 - External service: Music Assistant with the Sendspin provider enabled (port 8927), for `/music` only
 - discord.py is sourced from a tarball of unmerged PR Rapptz/discord.py#10548 (`[tool.uv.sources]` in `pyproject.toml`), because released 2.7.1 plays silence with davey 0.2. Unpin plan: `docs/todo/unpin-discordpy-davey-pr.md`
 - System: ffmpeg (audio playback), espeak (TTS fallback)
+
+## Pushing
+
+The maintainer's checkout runs a local pre-push hook that refuses a push whose history contains private strings (friends' names and Discord IDs, homelab hosts) or private paths (`audio/`, `data/`, `.env*`). If it refuses, take the string or path out and amend or rewrite the offending commit; never bypass it with `--no-verify`, because this repo is public and a pushed leak cannot be taken back.
 
 ## Docs
 

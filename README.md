@@ -154,7 +154,7 @@ export AUDIO_MAPPING_PATH="$PWD/audio/audio_mapping.json"
 # If using /music locally, also override MUSIC_DATA_DIR="$PWD/data/sendspin"
 uv run python hypebot3000.py
 
-# Tests (music lifecycle; not in the Docker image)
+# Tests (music lifecycle plus espeak, test HTTP server and TTS cache script; not in the Docker image)
 uv run pytest
 uv run python tests/mutate.py   # breaks each lifecycle invariant on purpose; each must fail a named test
 ```
