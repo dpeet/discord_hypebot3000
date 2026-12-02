@@ -12,7 +12,7 @@ When someone joins a voice channel, the bot detects the join, briefly batches si
 
 ## Where AI Shows Up
 
-- **Greeting voice:** AI-generated text-to-speech with a generic sports-broadcaster voice (Qwen3-TTS, falling back to Kokoro, then espeak).
+- **Greeting voice:** AI-generated text-to-speech with a generic sports-broadcaster voice. Greetings are pre-generated offline with Qwen3-TTS, which is too slow for live use on CPU; anything not in that cache is spoken live by Kokoro, with espeak as a last resort.
 - **Walk-on songs:** Some are AI-generated and others are each person's favorite track (the songs themselves are not in this repo).
 - **Logo:** AI-generated.
 - **Code:** Written with Claude Code.
@@ -22,7 +22,7 @@ When someone joins a voice channel, the bot detects the join, briefly batches si
 - Announces voice channel joins with embedded messages
 - Per-user custom walk-on audio via JSON mapping
 - Themed intro mixing: TTS greeting over background music via FFmpeg, organized into swappable seasons (NFL, Top Gun, …)
-- TTS cascade: Qwen3-TTS (sports-caster voice) → Kokoro → espeak
+- TTS: pre-generated Qwen3-TTS greetings (sports-caster voice), with live Kokoro → espeak for cache misses
 - Pre-generated TTS cache for instant playback (Qwen3-TTS is slow on CPU)
 - Weighted random audio type selection (custom/intro/TTS)
 - Pronunciation mapping for unpronounceable usernames
@@ -70,7 +70,7 @@ TTS_FALLBACK_ENABLED=true
 Run this **before** `docker compose up` (Docker creates missing bind-mount source directories owned by `root`, so `audio/` and `data/` must exist first):
 
 ```bash
-mkdir -p audio data && cp examples/audio/*.json audio/
+mkdir -p audio data && cp -n examples/audio/*.json audio/
 ```
 
 Create subdirectories for your audio files—walk-on tracks go under `audio/content/walkon/` and themed intro tracks go under `audio/content/<season>/`:
@@ -217,7 +217,7 @@ Audio type is chosen by weighted random (`AUDIO_WEIGHT_*` env vars):
 
 Users without custom audio get a proportional intro/TTS split. Fallback chain within each type: custom audio → themed intro → plain TTS → silent.
 
-TTS cascade: Qwen3-TTS (sports-caster voice) → Kokoro → espeak.
+Live TTS cascade: Kokoro → espeak. The Qwen3-TTS sports-caster greetings are pre-generated offline with `generate_tts_cache.py` and played from the cache first.
 
 Pre-generated TTS cache (`audio/cache/tts_cache/`) provides instant playback for known users. Cache misses fall through to real-time Kokoro (~0.7s).
 
@@ -236,10 +236,10 @@ Pre-generated TTS cache (`audio/cache/tts_cache/`) provides instant playback for
 | `AUDIO_WEIGHT_TTS` | No | `0.20` | Weight for plain TTS greeting |
 | `BATCH_WINDOW_SECONDS` | No | `0.75` | Wait for simultaneous joins (0.1-10.0s) |
 | `HEALTHCHECK_URL` | No | - | Healthchecks.io ping URL for the gateway dead-man's-switch; unset disables it |
-| `QWEN_TTS_URL` | No | - | Qwen3-TTS API URL (primary TTS) |
-| `QWEN_TTS_MODEL` | No | `qwen3-tts` | Qwen3-TTS model name |
-| `QWEN_TTS_VOICE` | No | `sports-caster` | Qwen3-TTS voice |
-| `TTS_API_URL` | No | - | Kokoro TTS API URL (fallback TTS) |
+| `QWEN_TTS_URL` | No | - | Qwen3-TTS server the cache was generated with; only logged at startup (`generate_tts_cache.py` takes `--url`) |
+| `QWEN_TTS_MODEL` | No | `qwen3-tts` | Qwen3-TTS model name; only logged at startup |
+| `QWEN_TTS_VOICE` | No | `sports-caster` | Qwen3-TTS voice; only logged at startup |
+| `TTS_API_URL` | No | - | Kokoro TTS API URL (live TTS for cache misses) |
 | `TTS_API_MODEL` | No | `kokoro` | Kokoro model name |
 | `TTS_API_VOICE` | No | `af_bella` | Kokoro voice |
 | `AUDIO_PADDING_START_MS` | No | `300` | Silence before audio playback (ms) |

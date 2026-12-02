@@ -37,10 +37,10 @@ audio/
 ```json
 {
   "files": [
-    {"file": "content/nfl/ESPN Monday Night Football.mp3", "trim": [0, 12]},
-    {"file": "content/nfl/NBC Sunday Night Football Theme.mp3", "trim": [0, 12]},
-    {"file": "content/nfl/NFL on FOX - Version 2.mp3", "trim": [0, 12]},
-    {"file": "content/nfl/NFL on CBS - 2010.mp3", "trim": [0, 12]}
+    {"file": "content/nfl/monday_night_theme.mp3", "trim": [0, 12]},
+    {"file": "content/nfl/sunday_night_theme.mp3", "trim": [0, 12]},
+    {"file": "content/nfl/network_theme_a.mp3", "trim": [0, 12]},
+    {"file": "content/nfl/network_theme_b.mp3", "trim": [0, 12]}
   ]
 }
 ```

@@ -37,7 +37,7 @@ Bot (`hypebot3000.py`), Music Assistant player and music lifecycle (`music.py`),
 3. **Audio Type Selection** (`select_audio_type`): Weighted random pick between "custom", "intro", and "tts" (env: `AUDIO_WEIGHT_CUSTOM/INTRO/TTS`; legacy `AUDIO_WEIGHT_NFL` honored as a fallback for the intro weight). Users without custom audio get proportional intro/tts split
 4. **Walk-on Resolution** (`play_walkon_for_user`): Shared function used by both `flush_batch` and `!testaudio`. Three-way flow: custom audio → themed intro → plain TTS
 5. **Themed Intro Mixing** (`mix_tts_with_theme`): Pre-mixes TTS greeting + themed background music via FFmpeg filter_complex into a temp WAV. Both streams independently loudnorm-normalized before mixing with `amix(normalize=0)`. End-aligned: TTS padded with 2s silence, delayed so it finishes when the background clip ends. Background tracks are grouped into **seasons** in `audio/themes.json` (`active` list + `seasons` map, each with per-file trim points); the intro pool is the union of tracks across active seasons. `load_theme_pool()`/`get_random_theme()` read it (falling back to legacy `audio/nfl_themes.json` when `themes.json` is absent)
-5a. **TTS Generation** (`generate_tts_audio`): Cascade of OpenAI-compatible APIs — Qwen3-TTS (sports-caster voice) → Kokoro → espeak. Shared `_generate_openai_tts()` handles both API backends
+5a. **TTS Generation** (`generate_tts_audio`): live TTS for cache misses — Kokoro (OpenAI-compatible API via `_generate_openai_tts()`) → espeak. espeak gets the text on stdin, never argv, because users choose the text and a leading `-` would be parsed as an option. Qwen3-TTS (sports-caster voice) is offline-only, through `generate_tts_cache.py`
 6. **Audio Resolution** (`get_user_audio`): user mapping (random selection from list) → `get_file_trim()` for trim lookup → default audio
 7. **Audio Playback** (`queue_audio` → `audio_queue_consumer` → `play_queued_audio`): Per-guild async queue, joins voice channel, plays via FFmpeg with loudnorm + alimiter, auto-disconnects after idle unless music is claimed (`music.guild_id`); while music plays, `music.mixer_for(guild)` returns the mixer walk-ons are mixed into
 7a. **Volume Normalization**: All audio normalized to `-26 LUFS` via `_loudnorm_filter()` helper (`_LOUDNORM_TARGET` constant). Two-pass (measured) for static files pre-analyzed at startup via `_warmup_loudnorm_cache()`; single-pass (estimated) for realtime-generated TTS. Themed intro mixes have both streams independently normalized before `amix(normalize=0)`, plus a final loudnorm pass at playback for consistent integrated loudness
@@ -58,9 +58,9 @@ All via environment variables (see `.env.example`):
 - `BATCH_WINDOW_SECONDS` (default 0.75) — how long to wait for simultaneous joins before announcing (0.1-10.0)
 - `MUSIC_SENDSPIN_URL` (optional; unset disables `/music`), `MUSIC_PLAYER_NAME` (default `Discord`), `MUSIC_DATA_DIR` (default `/data/sendspin`, a persisted volume), `MUSIC_DEFAULT_VOLUME` (0-100, default 30), `MUSIC_DUCK_GAIN` (default 0.25)
 - `HEALTHCHECK_URL` (optional) — Healthchecks.io ping URL for the gateway dead-man's-switch; unset disables it
-- `QWEN_TTS_URL`, `QWEN_TTS_VOICE`, `QWEN_TTS_MODEL` for primary TTS (Qwen3-TTS with sports-caster voice)
-- `TTS_API_URL`, `TTS_API_VOICE`, `TTS_API_MODEL` for fallback TTS (Kokoro)
-- TTS cascade: Qwen3-TTS → Kokoro → espeak
+- `QWEN_TTS_URL`, `QWEN_TTS_VOICE`, `QWEN_TTS_MODEL` — only logged at startup as the cache's source; `generate_tts_cache.py` takes `--url`/`--model`/`--voice`
+- `TTS_API_URL`, `TTS_API_VOICE`, `TTS_API_MODEL` for live TTS (Kokoro)
+- Greeting audio: cached Qwen3-TTS clip → live Kokoro → espeak
 
 Audio files and JSON maps live in `audio/`, which is gitignored and kept in a separate private checkout; example schemas live in `examples/audio/`:
 - Audio mappings in `audio/audio_mapping.json` (example: `examples/audio/audio_mapping.json`; user ID → list of filenames in `audio/content/walkon/`)
