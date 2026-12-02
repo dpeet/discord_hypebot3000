@@ -97,4 +97,3 @@ uv run python generate_tts_cache.py --url http://localhost:8880 --model kokoro -
 
 - `docs/complete/` — finished feature design docs
 - `docs/todo/` — planned feature specs
-- `docs/audio-mix-playground.html` — interactive HTML playground for visualizing/tuning the FFmpeg audio mixing pipeline (timeline, weights, filter chains). No external deps.
