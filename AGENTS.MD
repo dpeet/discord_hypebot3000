@@ -77,6 +77,7 @@ Qwen3-TTS (~30s/clip on CPU) is pre-generated offline. All user x template combo
 uv run python generate_tts_cache.py --dry-run                    # Preview what would be generated
 uv run python generate_tts_cache.py                              # Generate with Qwen3-TTS (default)
 uv run python generate_tts_cache.py --url http://localhost:8880 --model kokoro --voice af_bella  # Fast test with Kokoro
+# A different model/voice, or changed templates/pronunciations, makes existing clips stale; the script then stops unless --regenerate, which overwrites the whole cache
 ```
 
 **Bot behavior:** `get_cached_tts(user_id)` picks a random cached MP3. Used in both the themed-intro and plain TTS branches of `play_walkon_for_user()`. Cache miss (new user, no cache dir) falls through to real-time Kokoro (~0.7s). Cached files are pre-analyzed for two-pass loudnorm at startup alongside walk-on and NFL files.

@@ -2,12 +2,12 @@
 
 Confirms `/music join` plays Music Assistant (MA) audio into Discord with walk-ons over it, and that playback survives voice blips without dropping or stealing audio.
 
-**Preconditions:** on the host running the bot, rebuild and start the container (`docker compose up -d --build`, then wait for the `Music: Sendspin ws://music-assistant.local:8927/sendspin as 'Discord'` log line, about 90 s while loudnorm warms up). You are in a voice channel in your Discord server. MA web UI is open (http://music-assistant.local:8095). Keep a log tail open: `docker compose logs -f --since 1m | grep -v '\[3'`.
+**Preconditions:** on the host running the bot, rebuild and start the container (`docker compose up -d --build`, then wait for the `Music: Sendspin ws://music-assistant.local:8927/sendspin as 'Discord'` log line, about 90 s while loudnorm warms up). The bot is already paired with Music Assistant (README, Background Music setup), so **Discord** shows up as a player in MA. You are in a voice channel in your Discord server. MA web UI is open (http://music-assistant.local:8095). Keep a log tail open: `docker compose logs -f --since 1m | grep -v '\[3'`.
 
 ## Primary flow
 
 1. In Discord, run `/music join` from your voice channel. Expect: ephemeral reply "🎵 Music on in #channel…"; the bot joins your channel; log `Sendspin player 'Discord' connected`. MA Settings → Players shows **Discord** available (no "requires setup").
-2. In MA (or HA's media browser), start a playlist on **Discord**. Expect: music in Discord within ~1 s; log `Stream started with codec pcm`.
+2. In MA (or HA's media browser), start a playlist on **Discord**. Expect: music in Discord within ~1 s; log `Stream started with codec pcm` (from the `aiosendspin.client.connection` logger, not the bot's own).
 3. Change volume in MA (e.g. 30 → 60 → 20). Expect: loudness follows; log `Music volume 60`, `Music volume 20`.
 4. Pause in MA, then resume. Expect: silence within ~0.5 s, then music resumes.
 5. Skip to the next track in MA. Expect: new track within ~1 s, no stretch of the old track.
